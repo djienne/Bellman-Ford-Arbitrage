@@ -85,10 +85,28 @@ impl ArchiveReader {
             // thread using the already installed async client, without nesting runtimes.
             let frames = std::thread::spawn(move || -> Result<std::collections::HashMap<String, String>> {
                 tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-                    Ok(reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?
-                        .get(format!("{}/events", origin.trim_end_matches('/')))
-                        .query(&[("partition", partition), ("minute_ns", minute.to_string())])
-                        .send().await?.error_for_status()?.json().await?)
+                    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
+                    let url = format!("{}/events", origin.trim_end_matches('/'));
+                    let query = [("partition", partition), ("minute_ns", minute.to_string())];
+                    let (mut backoff, mut waited) = (1, 0);
+                    loop {
+                        let error = match client.get(&url).query(&query).send().await.and_then(|r| r.error_for_status()) {
+                            Ok(response) => return Ok(response.json().await?),
+                            Err(e) => e,
+                        };
+                        // A hub that is still starting (DNS/refused) or overloaded (timeout/5xx)
+                        // is waited for, like metadata discovery; anything else, or ~10 min
+                        // of unavailability, fails as before.
+                        let transient = error.is_connect() || error.is_timeout()
+                            || error.status().is_some_and(|s| s.is_server_error());
+                        if !transient || waited >= 600 {
+                            return Err(error.into());
+                        }
+                        eprintln!("central archive unavailable; retry in {backoff}s: {error}");
+                        tokio::time::sleep(Duration::from_secs(backoff)).await;
+                        waited += backoff;
+                        backoff = (backoff * 2).min(30);
+                    }
                 })
             }).join().map_err(|_| anyhow::anyhow!("archive reader thread failed"))??;
             self.cache.push_back((key.clone(), frames));
@@ -126,6 +144,32 @@ mod central_tests {
         assert!(reader.hydrate(&mut missing.input.event).unwrap_err().to_string().contains("unavailable or expired"));
         let legacy: Record = serde_json::from_slice(&record_bytes(&record, 5).unwrap()).unwrap();
         assert!(matches!(legacy.input.event, InputKind::Frame { text } if text == original));
+    }
+
+    #[test]
+    fn archive_fetch_waits_for_a_hub_that_is_still_starting() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Nothing listens for 0.5 s, so the first request is refused, as when bellman
+        // starts before the hub container.
+        let hub = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let (mut request, mut buf) = (Vec::new(), [0; 1024]);
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 { break }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let body = serde_json::json!({"session:1": "{\"channel\":\"bbo\"}"}).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        std::env::set_var("HL_ARCHIVE_HTTP", format!("http://127.0.0.1:{port}"));
+        let mut event = InputKind::Frame { text: serde_json::json!({"_hub_ref":{"event_id":"session:1",
+            "partition":"events/@107/bbo/2026-10-01/00","received_ns":1}}).to_string() };
+        ArchiveReader::default().hydrate(&mut event).unwrap();
+        assert!(matches!(event, InputKind::Frame { text } if text == "{\"channel\":\"bbo\"}"));
+        hub.join().unwrap();
     }
 }
 enum WriteItem {
