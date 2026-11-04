@@ -92,7 +92,7 @@ Forced replay uses separate accounts, one attempt per scenario, normal entries o
 | Depth feed | `l2_fast = true` (five levels per side) |
 | Quote and depth max age | 1 s, independently |
 | Socket watchdog | 30 s |
-| Recording rotation / cap | 1 h or 256 MiB / 50 GiB (stop, never delete) |
+| Recording rotation / cap | 1 h or 256 MiB / 50 GiB on disk (stop, never delete); closed segments zstd-3 (≈ 8–10x) |
 | Paper dust | Confirmed quantity below its token's order step; marks are not spendable cash |
 
 Decimal quantities and bps are strings. Set `l2_fast = false` for the slower twenty-level feed; see the [feed comparison](DOCS/DEPTH_FEED_CHECK.md).
@@ -112,7 +112,7 @@ This is a local receipt-time model, not a reconstruction of the matching engine.
 Each `runs/run-...` directory contains:
 
 - `manifest.json`: raw metadata, market/token identities, fees, configuration, source hashes, CPU quota and restored account state.
-- `events-*.jsonl`: ordered raw frames with clocks, decisions, orders, fills, episode boundaries and balances.
+- `events-*.jsonl`: ordered raw frames with clocks, decisions, orders, fills, episode boundaries and balances. When a segment closes it is compressed losslessly to `events-NNNNN.jsonl.zst` (round trip verified byte for byte before the original is removed); the newest segment of every run stays plain, so live writing and terminal-checkpoint recovery never read compressed data. Replay, recovery and `depth-probe` read both forms. Older runs are migrated once, with the screener stopped: `docker compose run --rm screener compact` (optionally `compact runs/run-...`).
 - `status.json`: minute summary, rankings, accounts, inventory marks, and separate structural / dormant / fresh-price / executable-depth coverage.
 - `final.json`: shutdown result. A clean run needs `recording_complete = true` and a checkpoint matching the durable terminal record; the file's existence alone proves nothing.
 

@@ -447,9 +447,13 @@ fn metadata_remap_preserves_pending_orders_and_depletion() {
 }
 
 fn recorded_v3() -> (std::path::PathBuf, std::path::PathBuf, Engine) {
+    recorded_v3_rotating(Config::default().rotate_bytes)
+}
+fn recorded_v3_rotating(rotate_bytes: u64) -> (std::path::PathBuf, std::path::PathBuf, Engine) {
     let cfg = Config {
         taker_fee_bps: Decimal::from(7),
         dust_limit_usdc: Decimal::from(10),
+        rotate_bytes,
         ..config()
     };
     let u = universe(&cfg);
@@ -645,6 +649,51 @@ fn clean_checkpoint_and_forced_negative_replay_use_real_accounting() {
     corrupt["accounts"][0]["balances"]["0"] = "999999".into();
     bellman_arb::journal::write_json(&path, &corrupt).unwrap();
     assert!(bellman_arb::journal::recover(&dir).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn closed_segments_are_compressed_and_replay_identically() {
+    use std::io::Read;
+    let segments = |dir: &std::path::Path| {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("events-"))
+            .collect();
+        v.sort();
+        v
+    };
+    let expected = [
+        "events-00000.jsonl.zst",
+        "events-00001.jsonl.zst",
+        "events-00002.jsonl.zst",
+        "events-00003.jsonl.zst",
+        "events-00004.jsonl", // the newest segment stays plain
+    ];
+    let (root, dir, e) = recorded_v3_rotating(1); // every record closes the previous segment
+    assert_eq!(segments(&dir), expected);
+    assert_eq!(e.report(), bellman_arb::journal::replay(&dir, None, true).unwrap().report());
+    let (_, restored) = bellman_arb::journal::recover(&dir).unwrap();
+    assert_eq!(
+        serde_json::to_value(restored).unwrap(),
+        serde_json::to_value(&e.accounts).unwrap()
+    );
+    // A crash between rename and delete leaves both copies: the plain original is read,
+    // and `compact` finishes the job.
+    let mut text = String::new();
+    bellman_arb::journal::open_segment(&dir.join("events-00001.jsonl.zst"))
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    std::fs::write(dir.join("events-00001.jsonl"), &text).unwrap();
+    assert_eq!(bellman_arb::journal::event_files(&dir).unwrap()[1], dir.join("events-00001.jsonl"));
+    assert_eq!(e.report(), bellman_arb::journal::replay(&dir, None, true).unwrap().report());
+    bellman_arb::journal::compact(&root).unwrap();
+    assert_eq!(segments(&dir), expected);
+    assert_eq!(e.report(), bellman_arb::journal::replay(&dir, None, true).unwrap().report());
+    std::fs::remove_file(dir.join("events-00002.jsonl.zst")).unwrap();
+    assert!(bellman_arb::journal::event_files(&dir).is_err(), "a gap must still be refused");
     std::fs::remove_dir_all(root).unwrap();
 }
 

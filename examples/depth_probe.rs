@@ -76,20 +76,9 @@ fn stats(rows: &[(u64, u64, usize, usize)]) -> Value {
         "nonincreasing_exchange_times":rows.windows(2).filter(|w|w[1].1<=w[0].1).count()})
 }
 fn load_live(dir: &Path) -> Result<Vec<Frame>> {
-    let mut files = fs::read_dir(dir)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    files.retain(|p| {
-        p.file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("events-")
-            && p.extension().is_some_and(|x| x == "jsonl")
-    });
-    files.sort();
     let mut frames = Vec::new();
-    for p in files {
-        let mut reader = BufReader::new(File::open(p)?);
+    for p in bellman_arb::journal::event_files(dir)? {
+        let mut reader = bellman_arb::journal::open_segment(&p)?;
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line)? == 0 {

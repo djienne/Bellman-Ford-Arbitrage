@@ -152,6 +152,94 @@ pub fn size(path: &Path) -> Result<u64> {
     }
     Ok(n)
 }
+/// Closed segments are stored zstd-compressed; the newest segment of a run stays
+/// plain, so live appends, truncated-tail recovery and `last_record` never meet
+/// compressed data. Level 3 measured 7.8x (format 6) and 10.2x (format 5) in 0.4 s
+/// per hourly segment on one core. Level 19 reaches 14x but needs ~90 s inside the
+/// screener's 1-CPU quota and would perturb the processing delays it records;
+/// recompress old runs offline if the extra space is ever needed.
+const SEGMENT_ZSTD_LEVEL: i32 = 3;
+
+/// Compress one closed segment to `<name>.zst`, verify the round trip byte for
+/// byte, then delete the original. Returns bytes saved; on error the plain
+/// segment is untouched and no temporary file remains.
+pub fn compress_segment(plain: &Path) -> Result<u64> {
+    let packed = PathBuf::from(format!("{}.zst", plain.display()));
+    let tmp = PathBuf::from(format!("{}.zst.tmp", plain.display()));
+    let result = (|| -> Result<u64> {
+        let mut encoder = zstd::stream::write::Encoder::new(File::create(&tmp)?, SEGMENT_ZSTD_LEVEL)?;
+        std::io::copy(&mut File::open(plain)?, &mut encoder)?;
+        encoder.finish()?.sync_all()?;
+        let mut original = BufReader::new(File::open(plain)?);
+        std::io::copy(
+            &mut zstd::stream::read::Decoder::new(File::open(&tmp)?)?,
+            &mut SameAs(&mut original),
+        )?;
+        ensure!(original.fill_buf()?.is_empty(), "compressed copy is shorter than {}", plain.display());
+        let saved = fs::metadata(plain)?.len().saturating_sub(fs::metadata(&tmp)?.len());
+        fs::rename(&tmp, &packed)?;
+        fs::remove_file(plain)?;
+        Ok(saved)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Write sink that fails unless every byte equals the next byte of the reader.
+struct SameAs<'a, R: Read>(&'a mut R);
+impl<R: Read> Write for SameAs<'_, R> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut expected = vec![0; buf.len()];
+        self.0.read_exact(&mut expected)?;
+        if expected != buf {
+            return Err(std::io::Error::other("compressed copy differs from original"));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn open_segment(path: &Path) -> Result<Box<dyn BufRead>> {
+    let file = File::open(path)?;
+    Ok(if path.extension().is_some_and(|e| e == "zst") {
+        Box::new(BufReader::new(zstd::stream::read::Decoder::new(file)?))
+    } else {
+        Box::new(BufReader::new(file))
+    })
+}
+
+/// One-off migration: compress every closed segment under `root`, keeping the
+/// newest segment of each run plain. Run it with the screener stopped.
+pub fn compact(root: &Path) -> Result<()> {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for e in fs::read_dir(&dir)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type()?.is_dir() {
+                dirs.push(e.path());
+            } else if name.starts_with("events-") && name.ends_with(".zst.tmp") {
+                fs::remove_file(e.path())?; // left by an interrupted compression
+            }
+        }
+        let files = event_files(&dir).with_context(|| dir.display().to_string())?;
+        let Some((_, closed)) = files.split_last() else { continue };
+        let (mut before, mut saved) = (0, 0);
+        for p in closed.iter().filter(|p| p.extension().is_some_and(|x| x == "jsonl")) {
+            before += fs::metadata(p)?.len();
+            saved += compress_segment(p)?;
+        }
+        if before > 0 {
+            println!("{}: {} MB -> {} MB", dir.display(), before / 1_000_000, (before - saved) / 1_000_000);
+        }
+    }
+    Ok(())
+}
+
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = BufWriter::new(File::create(&tmp)?);
@@ -277,6 +365,12 @@ fn writer(
                     out.get_ref().sync_all()?;
                     part += 1;
                     out = open(part)?;
+                    // `total` counted the closed segment uncompressed; compression is an
+                    // optimisation and must never stop the recorder.
+                    match compress_segment(&dir.join(format!("events-{:05}.jsonl", part - 1))) {
+                        Ok(saved) => total = total.saturating_sub(saved),
+                        Err(e) => eprintln!("segment compression skipped, plain copy kept: {e:#}"),
+                    }
                     bytes = 0;
                     first_ns = r.input.process_ns;
                 }
@@ -441,7 +535,7 @@ pub fn replay_model(
     let mut available = 0;
     let mut archive = ArchiveReader::default();
     for (fi, path) in files.iter().enumerate() {
-        let mut reader = BufReader::new(File::open(path)?);
+        let mut reader = open_segment(path)?;
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line)? == 0 {
@@ -523,23 +617,30 @@ pub fn replay_model(
     Ok(engine)
 }
 
-fn event_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
+/// Ordered segments of one run: `events-NNNNN.jsonl` or its compressed
+/// `events-NNNNN.jsonl.zst`. A crash between rename and delete in
+/// `compress_segment` leaves both; the plain original is then used.
+pub fn event_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut parts = std::collections::BTreeMap::new();
     for e in fs::read_dir(dir)? {
         let p = e?.path();
-        if p.file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("events-")
-            && p.extension().is_some_and(|e| e == "jsonl")
-        {
-            files.push(p);
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("events-") else { continue };
+        let (index, plain) = match (rest.strip_suffix(".jsonl"), rest.strip_suffix(".jsonl.zst")) {
+            (Some(i), _) => (i.to_string(), true),
+            (_, Some(i)) => (i.to_string(), false),
+            _ => continue,
+        };
+        let slot = parts.entry(index).or_insert_with(|| p.clone());
+        if plain {
+            *slot = p;
         }
     }
-    files.sort();
+    let files: Vec<PathBuf> = parts.into_values().collect();
     for (n, p) in files.iter().enumerate() {
+        let name = p.file_name().unwrap().to_string_lossy();
         ensure!(
-            p.file_name().unwrap() == format!("events-{n:05}.jsonl").as_str(),
+            name == format!("events-{n:05}.jsonl") || name == format!("events-{n:05}.jsonl.zst"),
             "missing journal part"
         );
     }

@@ -136,9 +136,13 @@ async fn execute(args: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
+    if command == "compact" {
+        // Run with the screener stopped: it compresses closed segments in place.
+        return journal::compact(Path::new(args.get(1).map(String::as_str).unwrap_or("runs")));
+    }
     anyhow::ensure!(
         matches!(command, "run" | "discover"),
-        "commands: discover, run, replay, live (requires the live build feature)"
+        "commands: discover, run, replay, compact, live (requires the live build feature)"
     );
     anyhow::ensure!(
         !args.iter().any(|a| a.starts_with("--force-")),
