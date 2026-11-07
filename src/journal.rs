@@ -48,9 +48,15 @@ pub struct Record {
     pub events: Vec<Value>,
 }
 
+/// Format 6 stores hub-backed frames as central references and runs model 5;
+/// format 7 stores them the same way and runs model 6.
+pub fn model_of(format: u32) -> u32 {
+    if format >= 7 { 6 } else { format.min(5) }
+}
+
 fn record_bytes(record: &Record, format: u32) -> Result<Vec<u8>> {
     let mut stored = serde_json::to_value(record)?;
-    if format == 6 {
+    if format >= 6 {
         if let InputKind::Frame { text } = &record.input.event {
             let frame: Value = serde_json::from_str(text)?;
             if let Some(reference) = frame.get("_hub") {
@@ -514,8 +520,8 @@ pub fn replay_model(
     model: Option<u32>,
 ) -> Result<Engine> {
     ensure!(
-        model.is_none_or(|m| matches!(m, 3..=5)),
-        "execution model must be 3, 4 or 5"
+        model.is_none_or(|m| matches!(m, 3..=6)),
+        "execution model must be 3, 4, 5 or 6"
     );
     let alternative = latencies.is_some()
         || quote_ms.is_some()
@@ -528,7 +534,7 @@ pub fn replay_model(
     );
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=6), "unsupported recording format");
+    ensure!(matches!(m.format, 1..=7), "unsupported recording format");
     let mut cfg = m.config;
     if let Some(ms) = quote_ms {
         cfg.quote_age_ms = ms;
@@ -555,9 +561,9 @@ pub fn replay_model(
     };
     engine.legacy_shadow = m.format == 1 && !alternative;
     engine.model_version = if alternative {
-        model.unwrap_or(m.format.clamp(4, 5))
+        model.unwrap_or(model_of(m.format).max(4))
     } else {
-        m.format.min(5)
+        model_of(m.format)
     };
     if !alternative {
         engine.paper_epoch = m.paper_epoch;
@@ -709,7 +715,7 @@ fn validate_checkpoint(m: &Manifest, report: &Value, terminal: &Record) -> Resul
     );
     ensure!(
         c["run_id"] == m.run_id
-            && c["accounting_version"] == m.format.min(5)
+            && c["accounting_version"] == model_of(m.format)
             && c["sequence"].as_u64() == Some(terminal.input.sequence),
         "checkpoint identity mismatch"
     );
@@ -758,7 +764,7 @@ fn last_record(path: &Path) -> Result<Record> {
 pub fn recover(dir: &Path) -> Result<(Universe, Vec<Account>)> {
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=6), "unsupported recovery format");
+    ensure!(matches!(m.format, 1..=7), "unsupported recovery format");
     if m.format >= 3 && dir.join("final.json").exists() {
         let report: Value =
             serde_json::from_reader(BufReader::new(File::open(dir.join("final.json"))?))?;

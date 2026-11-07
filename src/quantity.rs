@@ -83,6 +83,10 @@ pub struct Fill {
     pub fee_token: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ExecutionSource>,
+    /// Model 6: the IOC may also have filled beyond the visible levels; only the
+    /// visible part is booked and the rest is assumed cancelled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unseen_remainder: bool,
 }
 
 /// Each scenario owns one shared shadow book across all of its routes.
@@ -538,20 +542,20 @@ pub fn execute_model(
             break;
         }
     }
-    // A truncated view cannot establish the fill of the unseen remainder.
-    // Do not consume shadow capacity or book hypothetical proceeds on this path.
+    // A truncated view cannot establish the fill of the unseen remainder. Models 4-5
+    // refuse the whole fill (the account pauses for good); model 6 books only what is
+    // visible and assumes the IOC remainder was cancelled. That never invents proceeds,
+    // but the attempt is excluded from performance (paper.rs).
     if model >= 4 && fill.qty < order.qty {
         let truncated = view.scope == "top"
             || (view.scope == "l2" && view.rows.len() >= if cfg.l2_fast { 5 } else { 20 });
-        ensure!(
-            !truncated
-                || !view.rows.last().is_some_and(|l| if e.buy {
-                    l.px < order.limit
-                } else {
-                    l.px > order.limit
-                }),
-            "unknown_deeper_liquidity"
-        );
+        fill.unseen_remainder = truncated
+            && view.rows.last().is_some_and(|l| if e.buy {
+                l.px < order.limit
+            } else {
+                l.px > order.limit
+            });
+        ensure!(!fill.unseen_remainder || model >= 6, "unknown_deeper_liquidity");
     }
     ensure!(fill.spent <= order.budget, "paper_budget_exceeded");
     fill.fee = mul(fill.gross, m.fee)?.round_dp_with_strategy(

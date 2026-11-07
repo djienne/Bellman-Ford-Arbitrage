@@ -66,6 +66,11 @@ pub struct Model5 {
     pub adjusted_closed_profit: Decimal,
     pub retries: BTreeMap<u32, CleanupRetry>,
     pub eligibility: BTreeMap<String, (bool, u64)>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub assumed_remainders: u64,
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Account {
@@ -269,6 +274,7 @@ impl Account {
                             at,
                             json!({"order":p.order,"fill":f,"processing_lag_ns":now-at}),
                         );
+                        a.tainted |= f.unseen_remainder;
                         p.fill = Some(f);
                     }
                     Err(e) => {
@@ -470,6 +476,7 @@ impl Account {
             adjusted_closed_profit: Decimal::ZERO,
             retries: BTreeMap::new(),
             eligibility: BTreeMap::new(),
+            assumed_remainders: 0,
         });
         if self.attempt.is_none()
             && self.unobservable == 0
@@ -760,9 +767,12 @@ impl Account {
         }
         let m = self.model5.as_mut().unwrap();
         m.cash_change += cash;
+        // Model 6: an attempt that assumed an unseen IOC remainder was cancelled keeps
+        // its balances but leaves the performance statistics.
+        m.assumed_remainders += a.tainted as u64;
         if s.recovery {
             m.recovery_proceeds += cash;
-        } else {
+        } else if !a.tainted {
             m.adjusted_closed_profit += cash - debit;
             self.realized_usdc += cash;
             if s.forward_complete {
@@ -775,7 +785,7 @@ impl Account {
             .indicative_usdc
             .is_none()
             .then(|| "residual_mark_unavailable".into());
-        self.log(out,"attempt_ended",now,json!({"route":a.route,"status":if s.recovery {"recovery_completed"} else if s.forward_complete {"completed"} else {"cleaned"},"duration_ns":now.saturating_sub(a.started_ns),"cash_change_usdc":cash,"recovery_proceeds_usdc":if s.recovery {cash} else {Decimal::ZERO},"adjusted_closed_profit_usdc":if s.recovery {None} else {Some(cash-debit)},"opening_inventory_debit":debit,"included_in_performance":!s.recovery,"holdings":a.holdings,"balances":self.balances,"inventory":mark,"paused":self.paused}));
+        self.log(out,"attempt_ended",now,json!({"route":a.route,"status":if s.recovery {"recovery_completed"} else if s.forward_complete {"completed"} else {"cleaned"},"duration_ns":now.saturating_sub(a.started_ns),"cash_change_usdc":cash,"recovery_proceeds_usdc":if s.recovery {cash} else {Decimal::ZERO},"adjusted_closed_profit_usdc":if s.recovery {None} else {Some(cash-debit)},"opening_inventory_debit":debit,"included_in_performance":!s.recovery && !a.tainted,"holdings":a.holdings,"balances":self.balances,"inventory":mark,"paused":self.paused}));
     }
 
     /// Legacy model-3/4 dust policy; model 5 uses automatic confirmed cleanup.

@@ -147,6 +147,9 @@ fn v4_side_validity_unknown_depth_and_zero_fill_are_conservative() {
             .unwrap_err()
             .to_string()
             .contains("unknown_deeper"));
+        // Model 6 books only the visible lot and flags the unseen remainder.
+        let lower = quantity::execute_model(&order, &book, &u, &cfg, 3, None, 6).unwrap();
+        assert!(lower.unseen_remainder && lower.qty == Decimal::ONE);
         assert!(quantity::prepare_model(
             edge,
             Decimal::from(100),
@@ -1986,6 +1989,46 @@ fn model5_chunks_wait_for_replenishment_and_restart_preserves_retry() {
     step(&mut e, 1_300_000_000, InputKind::Clock);
     assert_eq!(e.accounts[0].balances[&1], dec("0.00880303").unwrap());
     assert!(e.accounts[0].attempt.is_none());
+}
+
+#[test]
+fn model6_books_visible_fill_and_keeps_trading_where_model5_pauses() {
+    for model in [5, 6] {
+        let mut e = cleanup_engine("0.05880303");
+        e.model_version = model;
+        let frame = |bid: &str, size: &str, t: u64| InputKind::Frame {
+            text: bbo(0, bid, size, "99", "100", t),
+        };
+        step(&mut e, 1, frame("86", "0.02", 1)); // cleanup sells 0.02 at limit 86
+        // Before arrival the bid improves but shows less than the order: deeper,
+        // unseen levels may or may not have filled the rest.
+        step(&mut e, 100_000_000, frame("87", "0.01", 2));
+        let arrived = step(&mut e, 250_000_001, InputKind::Clock);
+        step(&mut e, 500_000_001, InputKind::Clock);
+        let a = &e.accounts[0];
+        if model == 5 {
+            assert!(arrived.iter().any(|v| v["type"] == "unobservable"));
+            assert!(a.paused.as_ref().unwrap().starts_with("unresolved"));
+            continue;
+        }
+        assert!(arrived
+            .iter()
+            .any(|v| v["type"] == "arrived" && v["data"]["fill"]["unseen_remainder"] == true));
+        let t = a.attempt.as_ref().unwrap();
+        assert!(a.paused.is_none() && a.unobservable == 0 && t.tainted);
+        assert_eq!(t.holdings[&1], dec("0.04880303").unwrap()); // only the visible 0.01 sold
+        // Ample liquidity finishes the cleanup: counted as an assumption, never paused.
+        let mut t = 600_000_000;
+        for _ in 0..10 {
+            step(&mut e, t, frame("86", "100", t)); // cleanup resubmits on new liquidity
+            let Some(at) = e.deadline() else { break };
+            step(&mut e, at, InputKind::Clock);
+            t = at + 1;
+        }
+        let a = &e.accounts[0];
+        assert!(a.attempt.is_none() && a.paused.is_none(), "{:?}", a.attempt);
+        assert_eq!(a.model5.as_ref().unwrap().assumed_remainders, 1);
+    }
 }
 
 #[test]
