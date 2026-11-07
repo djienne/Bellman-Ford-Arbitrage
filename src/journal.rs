@@ -62,7 +62,8 @@ fn record_bytes(record: &Record, format: u32) -> Result<Vec<u8>> {
 }
 
 /// Run journals retain decisions and receipt clocks; raw public frames live once
-/// in the 90-day central archive. A missing event blocks replay/recovery explicitly.
+/// in the 90-day central archive. A missing event blocks replay explicitly; recovery
+/// after an unclean stop uses the last minute summary instead (see `recover`).
 #[derive(Default)]
 struct ArchiveReader {
     cache: std::collections::VecDeque<(String, std::collections::HashMap<String, String>)>,
@@ -113,7 +114,7 @@ impl ArchiveReader {
             if self.cache.len() > 128 { self.cache.pop_front(); }
         }
         *text = self.cache.iter().find(|(k, _)| k == &key).and_then(|(_, v)| v.get(id))
-            .context("canonical event unavailable or expired; replay is incomplete")?.clone();
+            .with_context(|| format!("canonical event {id} in {partition} unavailable or expired; replay is incomplete"))?.clone();
         Ok(())
     }
 }
@@ -766,6 +767,17 @@ pub fn recover(dir: &Path) -> Result<(Universe, Vec<Account>)> {
             let last = last_record(files.last().context("missing checkpoint journal")?)?;
             return Ok((m.universe.clone(), validate_checkpoint(&m, &report, &last)?));
         }
+    }
+    // Unclean stop: resume from the newest minute summary, written only after every
+    // earlier record was synced. Replaying a weeks-long run takes hours and needs every
+    // archived frame; the hub publishes before fsync, so an unclean hub stop loses some.
+    // Ceiling: activity after that summary (<= ~60 s) is not applied; in-flight attempts
+    // are paused by `interrupt("restart recording gap")` in main. Replay stays the
+    // fallback for runs that ended before their first summary.
+    if let Ok(file) = File::open(dir.join("status.json")) {
+        let status: Value = serde_json::from_reader(BufReader::new(file))?;
+        eprintln!("{}: unclean stop; paper accounts resume from the last minute summary", dir.display());
+        return Ok((m.universe.clone(), serde_json::from_value(status["accounts"].clone())?));
     }
     let prior = replay(dir, None, true)?;
     Ok((prior.universe, prior.accounts))

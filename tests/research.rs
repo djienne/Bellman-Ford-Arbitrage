@@ -653,6 +653,24 @@ fn clean_checkpoint_and_forced_negative_replay_use_real_accounting() {
 }
 
 #[test]
+fn unclean_stop_recovers_from_minute_summary_without_replay() {
+    let (root, dir, e) = recorded_v3();
+    std::fs::remove_file(dir.join("final.json")).unwrap();
+    bellman_arb::journal::write_json(&dir.join("status.json"), &e.report()).unwrap();
+    // A journal that cannot be replayed (e.g. archive frames lost) must not block recovery.
+    std::fs::write(dir.join("events-00000.jsonl"), "{\"unreplayable\"\n").unwrap();
+    let (_, restored) = bellman_arb::journal::recover(&dir).unwrap();
+    assert_eq!(
+        serde_json::to_value(restored).unwrap(),
+        serde_json::to_value(&e.accounts).unwrap()
+    );
+    // Without a summary, the replay fallback still refuses the corrupt journal.
+    std::fs::remove_file(dir.join("status.json")).unwrap();
+    assert!(bellman_arb::journal::recover(&dir).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn closed_segments_are_compressed_and_replay_identically() {
     use std::io::Read;
     let segments = |dir: &std::path::Path| {
