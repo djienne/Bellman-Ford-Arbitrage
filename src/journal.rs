@@ -49,9 +49,9 @@ pub struct Record {
 }
 
 /// Format 6 stores hub-backed frames as central references and runs model 5;
-/// format 7 stores them the same way and runs model 6.
+/// format 7 stores them the same way and runs model 6, format 8 runs model 7.
 pub fn model_of(format: u32) -> u32 {
-    if format >= 7 { 6 } else { format.min(5) }
+    if format >= 7 { format - 1 } else { format.min(5) }
 }
 
 fn record_bytes(record: &Record, format: u32) -> Result<Vec<u8>> {
@@ -520,8 +520,8 @@ pub fn replay_model(
     model: Option<u32>,
 ) -> Result<Engine> {
     ensure!(
-        model.is_none_or(|m| matches!(m, 3..=6)),
-        "execution model must be 3, 4, 5 or 6"
+        model.is_none_or(|m| matches!(m, 3..=7)),
+        "execution model must be 3, 4, 5, 6 or 7"
     );
     let alternative = latencies.is_some()
         || quote_ms.is_some()
@@ -534,7 +534,7 @@ pub fn replay_model(
     );
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=7), "unsupported recording format");
+    ensure!(matches!(m.format, 1..=8), "unsupported recording format");
     let mut cfg = m.config;
     if let Some(ms) = quote_ms {
         cfg.quote_age_ms = ms;
@@ -764,7 +764,7 @@ fn last_record(path: &Path) -> Result<Record> {
 pub fn recover(dir: &Path) -> Result<(Universe, Vec<Account>)> {
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=7), "unsupported recovery format");
+    ensure!(matches!(m.format, 1..=8), "unsupported recovery format");
     if m.format >= 3 && dir.join("final.json").exists() {
         let report: Value =
             serde_json::from_reader(BufReader::new(File::open(dir.join("final.json"))?))?;

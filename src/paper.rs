@@ -162,6 +162,7 @@ impl Account {
                 cfg,
                 now,
                 Some(&self.shadow),
+                model,
             )?;
             return self.start_plan(r, episode, plan, books, u, cfg, now, out);
         }

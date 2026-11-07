@@ -233,6 +233,7 @@ pub fn prepare_model(
         slippage,
         model,
         Decimal::from(10),
+        None,
     )
 }
 fn prepare_minimum(
@@ -245,20 +246,29 @@ fn prepare_minimum(
     slippage: Decimal,
     model: u32,
     minimum: Decimal,
+    shadow: Option<&Shadow>,
 ) -> Result<Order> {
     ensure!(input > Decimal::ZERO, "no_balance");
     let view = book.execution_side(e.buy, now, cfg, None, model)?;
     let rows = view.rows;
     ensure!(!rows.is_empty(), "no_liquidity");
     let dp = u.tokens[&u.markets[e.market].base].sz_decimals;
+    // Model 7 plans on the depth the account's shadow still has, exactly as reprice_planned
+    // does at submission; planning on the full book let a 5 bps plan fail its own repricing.
+    let size = |l: &Level| shadow.map_or(l.sz, |s| floor(s.available(e, l), dp));
+    let factor = Decimal::ONE + if e.buy { slippage } else { -slippage } / Decimal::from(10_000);
     let mut budget = input;
     let mut qty = Decimal::ZERO;
     let mut marginal = rows[0].px;
+    let mut best: Option<(Decimal, Decimal)> = None;
     for l in rows {
+        if shadow.is_some() && size(l) <= Decimal::ZERO {
+            continue; // consumed by this account's earlier fills
+        }
         let take = if e.buy {
-            div(budget, l.px)?.min(l.sz)
+            div(budget, l.px)?.min(size(l))
         } else {
-            budget.min(l.sz)
+            budget.min(size(l))
         };
         if take <= Decimal::ZERO {
             break;
@@ -266,6 +276,15 @@ fn prepare_minimum(
         qty += take;
         budget -= if e.buy { mul(take, l.px)? } else { take };
         marginal = l.px;
+        if model >= 7 && e.buy {
+            // A sliver of a far level must not impose its limit on the whole quantity: keep
+            // the largest whole-lot buy affordable at the limit of the levels it needs.
+            let limit = limit_price(mul(marginal, factor)?, dp, true);
+            let q = floor(qty.min(div(input, limit)?), dp);
+            if best.is_none_or(|(b, _)| q > b) {
+                best = Some((q, limit));
+            }
+        }
         if budget <= Decimal::ZERO {
             break;
         }
@@ -278,15 +297,17 @@ fn prepare_minimum(
     if !e.buy {
         qty = input;
     }
-    let factor = Decimal::ONE + if e.buy { slippage } else { -slippage } / Decimal::from(10_000);
-    let limit = limit_price(mul(marginal, factor)?, dp, e.buy);
+    let mut limit = limit_price(mul(marginal, factor)?, dp, e.buy);
     ensure!(limit > Decimal::ZERO, "invalid_limit");
     if e.buy {
         qty = qty.min(div(input, limit)?);
     }
+    if let Some((q, l)) = best {
+        (qty, limit) = (q, l);
+    }
     qty = floor(qty, dp);
     ensure!(
-        view.scope != "top" || qty <= rows[0].sz,
+        view.scope != "top" || qty <= size(&rows[0]),
         "insufficient_top_depth"
     );
     ensure!(qty > Decimal::ZERO, "below_lot");
@@ -321,6 +342,7 @@ pub fn prepare_residual(
         cfg.unwind_slippage_bps,
         4,
         Decimal::ZERO,
+        None,
     )
 }
 
@@ -359,7 +381,7 @@ pub fn live_plan(
     cfg: &Config,
     now: u64,
 ) -> Result<LivePlan> {
-    pooled_plan(route, start, carry, books, u, cfg, now, None)
+    pooled_plan(route, start, carry, books, u, cfg, now, None, 4)
 }
 
 /// Estimates consume a private shadow copy, never the account's liquidity.
@@ -372,6 +394,7 @@ pub fn pooled_plan(
     cfg: &Config,
     now: u64,
     shadow: Option<&Shadow>,
+    model: u32,
 ) -> Result<LivePlan> {
     let edges = route.funded_edges(u).context("not_usdc_funded")?;
     let carry: Balances = carry
@@ -385,7 +408,8 @@ pub fn pooled_plan(
     let mut orders = Vec::new();
     let mut hypothetical = shadow.cloned();
     for e in &edges {
-        let o = prepare_model(
+        // execution_side and source only distinguish models below 4, so models 4-6 are unchanged.
+        let o = prepare_minimum(
             *e,
             amount(&balances, e.from(u)),
             &books[e.market],
@@ -393,7 +417,9 @@ pub fn pooled_plan(
             cfg,
             now,
             cfg.slippage_bps,
-            4,
+            model.max(4),
+            Decimal::from(10),
+            if model >= 7 { hypothetical.as_ref() } else { None },
         )?;
         let f = execute_model(&o, &books[e.market], u, cfg, now, hypothetical.as_mut(), 4)?;
         ensure!(f.qty == o.qty, "insufficient_depth");
@@ -413,12 +439,19 @@ pub fn pooled_plan(
         };
         let net = (needed - amount(&carry, e.to(u))).max(Decimal::ZERO);
         let token = &u.tokens[&e.to(u)];
-        let qty = buy_to_receive(
+        let mut qty = buy_to_receive(
             net,
             u.markets[e.market].fee,
             token.sz_decimals,
             token.wei_decimals,
         )?;
+        if model >= 7 && qty > Decimal::ZERO {
+            // Trim no lower than the smallest lot meeting the minimum, instead of rejecting
+            // a route whose untrimmed buy was legal; the extra lot stays pooled inventory.
+            let least = div(Decimal::from(10), orders[i].limit)?
+                .round_dp_with_strategy(token.sz_decimals, RoundingStrategy::ToPositiveInfinity);
+            qty = qty.max(least);
+        }
         // A sale's conservative limit can demand more funding than its observed
         // fill. Never increase the feasible forward allocation during trimming.
         if qty > Decimal::ZERO && qty < orders[i].qty {

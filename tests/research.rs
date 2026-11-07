@@ -2102,6 +2102,7 @@ fn model5_pooled_estimates_are_shadow_private_and_charge_carried_inventory() {
         &e.config,
         e.now,
         Some(&e.accounts[0].shadow),
+        5,
     )
     .unwrap();
     assert!(p.opening_inventory_debit > Decimal::ZERO);
@@ -2118,7 +2119,8 @@ fn model5_pooled_estimates_are_shadow_private_and_charge_carried_inventory() {
         &e.universe,
         &e.config,
         e.now,
-        Some(&e.accounts[0].shadow)
+        Some(&e.accounts[0].shadow),
+        5
     )
     .is_err());
     // A funding shortfall cannot silently shrink the planned next leg.
@@ -2525,4 +2527,73 @@ fn replay_preserves_legacy_shadow_model_and_uses_new_model_for_format_two() {
         assert_eq!(visible, Decimal::from(if format == 1 { 10 } else { 3 }));
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Model 7 sizing fixes, with the numbers from the 2026-11-07 GPT-6 Pro review.
+#[test]
+fn model7_plans_on_shadow_depth_keeps_affordable_lots_and_clamps_trims() {
+    let cfg = Config {
+        slippage_bps: Decimal::from(2),
+        ..config()
+    };
+    // A trades in whole units, B in 0.01.
+    let u = Universe::parse(&json!({"tokens":[
+    {"index":0,"name":"USDC","tokenId":"usd","szDecimals":8,"weiDecimals":8},
+    {"index":1,"name":"A","tokenId":"a","szDecimals":0,"weiDecimals":8},
+    {"index":2,"name":"B","tokenId":"b","szDecimals":2,"weiDecimals":8}],
+    "universe":[{"index":1,"name":"@1","tokens":[1,0]},{"index":2,"name":"@2","tokens":[1,2]},{"index":3,"name":"@3","tokens":[2,0]}]}),&cfg).unwrap();
+    let l2 = |m: usize, bids: &[(&str, &str)], asks: &[(&str, &str)]| {
+        let side = |v: &[(&str, &str)]| v.iter().map(|(px, sz)| json!({"px":px,"sz":sz})).collect::<Vec<_>>();
+        json!({"channel":"l2Book","data":{"coin":format!("@{}",m+1),"time":1,"levels":[side(bids),side(asks)]}}).to_string()
+    };
+    let load = |frames: &[String]| {
+        let (mut books, mut shadow) = ((0..3).map(|_| Book::default()).collect::<Vec<_>>(), Shadow::default());
+        for f in frames {
+            let up = book::parse(f, &u, 1, 1).unwrap().unwrap();
+            assert!(books[up.market].apply(&up));
+            shadow.update(&up);
+        }
+        (books, shadow)
+    };
+    let route = |edges: [(usize, bool); 3]| {
+        let routes = u.routes(&cfg).unwrap();
+        routes.into_iter().find(|r| r.edges.iter().all(|e| edges.contains(&(e.market, e.buy)))).unwrap()
+    };
+    let buy_a = bellman_arb::market::Edge { market: 0, buy: true };
+    let now = 1_000;
+
+    // #2: 100 USDC against asks 9 @ 10 and 1 @ 100. The sliver at 100 set a 100.02 limit and
+    // floored the whole buy to zero; model 7 buys the 9 affordable at 10.002.
+    let (books, _) = load(&[l2(0, &[("9.9", "100")], &[("10", "9"), ("100", "1")])]);
+    let prepare = |model| quantity::prepare_model(buy_a, Decimal::from(100), &books[0], &u, &cfg, now, cfg.slippage_bps, model);
+    assert!(prepare(6).unwrap_err().to_string().contains("below_lot"));
+    let o = prepare(7).unwrap();
+    assert_eq!((o.qty, o.limit), (Decimal::from(9), dec("10.002").unwrap()));
+
+    // #1: this account already took the 99.99 ask. Model 6 planned on it and then failed its own
+    // repricing on the unchanged book; model 7 plans on what is left and reprices identically.
+    let (books, mut shadow) = load(&[
+        l2(0, &[("99.9", "10")], &[("99.99", "5"), ("100", "5")]),
+        l2(1, &[("20", "100")], &[("20.01", "100")]),
+        l2(2, &[("5", "1000")], &[("5.001", "1000")]),
+    ]);
+    shadow.consume(buy_a, dec("99.99").unwrap(), Decimal::from(5));
+    let start = Decimal::from(2) * quantity::limit_price(dec("99.99").unwrap() * dec("1.0002").unwrap(), 0, true);
+    let forward = route([(0, true), (1, false), (2, false)]);
+    let plan = |model| quantity::pooled_plan(&forward, start, &BTreeMap::new(), &books, &u, &cfg, now, Some(&shadow), model);
+    let reprice = |o: &quantity::Order| quantity::reprice_planned(o, start, &books[0], &shadow, &u, &cfg, now);
+    let old = plan(6).unwrap();
+    assert!(reprice(&old.orders[0]).unwrap_err().to_string().contains("planned_funding_shortfall"));
+    let new = plan(7).unwrap();
+    assert_eq!(reprice(&new.orders[0]).unwrap().limit, new.orders[0].limit);
+
+    // #3: carried B covers most of the second leg, so the first buy trims to 1.53 B (7.65 USDC).
+    // Model 6 rejected the whole route; model 7 keeps the smallest lot meeting 10 USDC.
+    let reverse = route([(2, true), (1, true), (0, false)]);
+    let carry = BTreeMap::from([(2, dec("38.5").unwrap())]);
+    let plan = |model| quantity::pooled_plan(&reverse, Decimal::from(100), &carry, &books, &u, &cfg, now, Some(&shadow), model);
+    assert!(plan(6).unwrap_err().to_string().contains("minimum_notional"));
+    let first = plan(7).unwrap().orders[0].clone();
+    assert!(first.qty < Decimal::from(19) && first.qty * first.limit >= Decimal::from(10));
+    assert!((first.qty - dec("0.01").unwrap()) * first.limit < Decimal::from(10));
 }

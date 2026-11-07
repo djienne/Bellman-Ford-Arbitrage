@@ -516,6 +516,7 @@ impl Engine {
                             &self.config,
                             self.now,
                             Some(&a.shadow),
+                            self.model_version,
                         ) {
                             if forced || p.estimate.bps > self.config.min_profit_bps {
                                 plans.push(p);
@@ -797,6 +798,7 @@ impl Engine {
                         &self.config,
                         self.now,
                         None,
+                        self.model_version,
                     )
                     .map(|p| p.estimate)
                 } else {
