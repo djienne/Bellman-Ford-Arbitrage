@@ -2597,3 +2597,44 @@ fn model7_plans_on_shadow_depth_keeps_affordable_lots_and_clamps_trims() {
     assert!(first.qty < Decimal::from(19) && first.qty * first.limit >= Decimal::from(10));
     assert!((first.qty - dec("0.01").unwrap()) * first.limit < Decimal::from(10));
 }
+
+#[test]
+fn model8_skips_entries_whose_first_book_expires_before_arrival() {
+    // 2026-11-08: a 250 ms account entered on an 830 ms old book with a 1000 ms limit;
+    // no newer frame came, the arrival fill was unknowable and the account froze for good.
+    for model in [7, 8] {
+        let cfg = Config {
+            quote_age_ms: 1000,
+            depth_age_ms: 1000,
+            ..config()
+        };
+        let mut e = Engine::new(cfg.clone(), universe(&cfg), None).unwrap();
+        e.model_version = model;
+        for a in &mut e.accounts {
+            a.upgrade(5, None, 0);
+        }
+        step(&mut e, 0, InputKind::Open);
+        let frame = |m: usize, b: &str, a: &str, t: u64| InputKind::Frame {
+            text: raw(m, b, a, "1000", t),
+        };
+        step(&mut e, 1, frame(0, "9.99", "10", 1)); // first-leg book, then quiet
+        step(&mut e, 800_000_000, frame(1, "2.02", "2.021", 2));
+        let decided = step(&mut e, 800_000_001, frame(2, "5", "5.001", 3));
+        let entered = decided.iter().any(|v| v["type"] == "submitted");
+        if model == 7 {
+            assert!(entered);
+            let arrival = e.deadline().unwrap(); // 1.05 s: the book is 1.05 s old
+            let ev = step(&mut e, arrival, InputKind::Clock);
+            assert!(ev.iter().any(|v| v["type"] == "unobservable"));
+            let confirmation = e.deadline().unwrap();
+            step(&mut e, confirmation, InputKind::Clock);
+            assert!(e.accounts[0].paused.as_ref().unwrap().starts_with("unresolved"));
+            continue;
+        }
+        assert!(!entered, "model 8 must not enter on a book stale at arrival");
+        assert!(e.accounts[0].attempt.is_none() && e.accounts[0].paused.is_none());
+        // A fresh first-leg frame makes the same route enterable again.
+        let ev = step(&mut e, 900_000_000, frame(0, "9.99", "10", 4));
+        assert!(ev.iter().any(|v| v["type"] == "submitted"));
+    }
+}

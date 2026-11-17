@@ -188,6 +188,13 @@ impl Book {
             && !o.levels[1].is_empty())
         .then_some(o)
     }
+    /// Whether the newest frame alone can still support an arrival fill at `at`
+    /// (`execution_side` needs it within both age limits unless newer data arrives).
+    pub fn fresh_through(&self, at: u64, cfg: &Config) -> bool {
+        self.latest().is_some_and(|o| {
+            at.saturating_sub(o.receipt_ns) <= cfg.quote_age_ms.min(cfg.depth_age_ms) * 1_000_000
+        })
+    }
     /// An explicitly empty side is observable no-liquidity, unlike a missing/stale frame.
     pub fn known_empty(&self, buy: bool, now: u64, cfg: &Config) -> bool {
         self.latest().is_some_and(|o| {

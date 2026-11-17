@@ -520,8 +520,8 @@ pub fn replay_model(
     model: Option<u32>,
 ) -> Result<Engine> {
     ensure!(
-        model.is_none_or(|m| matches!(m, 3..=7)),
-        "execution model must be 3, 4, 5, 6 or 7"
+        model.is_none_or(|m| matches!(m, 3..=8)),
+        "execution model must be 3, 4, 5, 6, 7 or 8"
     );
     let alternative = latencies.is_some()
         || quote_ms.is_some()
@@ -534,7 +534,7 @@ pub fn replay_model(
     );
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=8), "unsupported recording format");
+    ensure!(matches!(m.format, 1..=9), "unsupported recording format");
     let mut cfg = m.config;
     if let Some(ms) = quote_ms {
         cfg.quote_age_ms = ms;
@@ -764,7 +764,7 @@ fn last_record(path: &Path) -> Result<Record> {
 pub fn recover(dir: &Path) -> Result<(Universe, Vec<Account>)> {
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=8), "unsupported recovery format");
+    ensure!(matches!(m.format, 1..=9), "unsupported recovery format");
     if m.format >= 3 && dir.join("final.json").exists() {
         let report: Value =
             serde_json::from_reader(BufReader::new(File::open(dir.join("final.json"))?))?;

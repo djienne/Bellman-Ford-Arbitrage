@@ -76,7 +76,7 @@ async fn execute(args: &[String]) -> Result<()> {
             .transpose()?;
         anyhow::ensure!(
             !args.iter().any(|a| a == "--execution-model") || execution_model.is_some(),
-            "execution model requires 3, 4, 5, 6 or 7"
+            "execution model requires 3, 4, 5, 6, 7 or 8"
         );
         anyhow::ensure!(
             !args.iter().any(|a| a == "--new-paper-epoch"),
@@ -262,14 +262,14 @@ async fn execute(args: &[String]) -> Result<()> {
     }
     let created = hyperliquid::utc_ns();
     let mut engine = Engine::new(cfg.clone(), u.clone(), accounts)?;
-    engine.model_version = 7;
+    engine.model_version = 8;
     for a in &mut engine.accounts {
         a.upgrade(5, None, u.usdc);
     }
     engine.paper_epoch = epoch.clone();
     engine.predecessor_run_id = predecessor.clone();
     let manifest = Manifest {
-        format: 8, // model 7; frames carrying hub references are stored as references
+        format: 9, // model 8; frames carrying hub references are stored as references
         observer_only: false,
         run_id: format!("run-{created}"),
         created_utc_ns: created,

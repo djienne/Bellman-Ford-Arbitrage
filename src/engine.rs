@@ -518,7 +518,19 @@ impl Engine {
                             Some(&a.shadow),
                             self.model_version,
                         ) {
-                            if forced || p.estimate.bps > self.config.min_profit_bps {
+                            // Model 8: skip an entry whose first-leg book will be past the
+                            // freshness limit on arrival. Without a newer frame that fill is
+                            // unknowable and pauses the account for good (2026-11-08: a quiet
+                            // USDT0 book, 830 ms old at decision, froze the 250/500 ms accounts).
+                            // Ceiling: later legs are not gated and can still go unresolved.
+                            let arrives_fresh = self.model_version < 8
+                                || p.orders.first().is_none_or(|o| {
+                                    self.books[o.edge.market].fresh_through(
+                                        self.now + a.latency_ms * 1_000_000,
+                                        &self.config,
+                                    )
+                                });
+                            if arrives_fresh && (forced || p.estimate.bps > self.config.min_profit_bps) {
                                 plans.push(p);
                             }
                         }
