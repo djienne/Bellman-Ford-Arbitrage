@@ -12,6 +12,14 @@ This is an **arbitrage opportunity screener and paper trader** for Hyperliquid s
 >
 > **Paper model 5:** pooled lot-aware sizing and automatic confirmed-inventory cleanup. Existing balances and the funding epoch continue across the upgrade. Optional live accounting stays at version 2. See [validation](DOCS/VALIDATION.md) and the dated [observation review](DOCS/OBSERVATION_REVIEW.md). Profitable live arbitrage has not been demonstrated.
 
+### Local execution timing (model 9)
+
+`run --local-timing` uses the September 30 local spot order journals. The 100/250/500 ms scenarios specify **arrival only**. The primary assumes 250 ms. Each reservation follows a delayed account check and a fresh valuation of the selected route and size. Simulated proceeds become available at a separately sampled terminal-confirmation deadline. The profile uses six ordinary forward IOC observations, including one confirmed before a controlled shutdown. Two intervals from the preceding cycle's completion to the next entry estimate approximate the account check. Cleanup uses the forward timing sample because the training session contains only one recovery sale. Public book age is measured from local receipt.
+
+Run `docker compose run --rm -T check cargo run --release --locked --example local_calibration` to reproduce the training and eight-order held-out comparison from the saved journals. For a fixed recorded prefix, run `replay RUN --verify`, then `replay RUN --local-timing --surviving-depth-pct 75` via the screener image. Repeat with 100 and 50. The percentage reduces visible size at simulated arrival, after accounting for previously consumed lots. Each comparison starts with independent funds. `accounts[].local` reports timing draws, entry checks, cleanup orders and adjusted closed profit by route. `arrival_book_age` reports price and quantity ages for each arrival assumption. Switching the continuous profile requires a clean predecessor and a new paper epoch.
+
+For an existing model-8 installation, stop the paper screener cleanly, build the new image, and initialize the new epoch once with `docker compose run --rm --no-deps screener run --local-timing --new-paper-epoch YOUR_NEW_ID --duration 0`. Then use `docker compose up -d screener`. Ordinary restarts restore that epoch.
+
 ## How it works
 
 ### The math
@@ -92,7 +100,7 @@ Forced replay uses separate accounts, one attempt per scenario, normal entries o
 | Cycle length | 3–6 trades |
 | Candidate input | 25, 100, 250, 1,000 USDC |
 | Paper funding | 10,000 virtual USDC per independent account |
-| Latency scenarios | 100, **250**, 500 ms each way, per order |
+| Paper arrival scenarios | 100, **250**, 500 ms per order. Compose uses local confirmation timing |
 | Entry threshold | strictly > 5 bps after size, fee and rounding |
 | Adverse IOC limit / unwind | 2 bps / 50 bps |
 | Depth feed | `l2_fast = true` (five levels per side) |

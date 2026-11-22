@@ -114,6 +114,7 @@ pub struct Stats {
     pub hot_cycles_evaluated: u64,
     pub deadline_lag: Histogram,
     pub arrival_sources: BTreeMap<String, u64>,
+    pub fill_ages: BTreeMap<u64, [Histogram; 2]>,
 }
 
 pub struct Engine {
@@ -215,7 +216,9 @@ impl Engine {
     }
     /// Earliest execution deadline; quiet feeds must not delay paper orders.
     pub fn deadline(&self) -> Option<u64> {
-        self.accounts.iter().filter_map(Account::deadline).min()
+        self.accounts.iter().filter_map(|a| {
+            a.deadline().or_else(|| a.local.as_ref()?.check.as_ref().map(|c| c.ready_ns))
+        }).min()
     }
     /// Commit newly prepared orders at actual decision completion, not at the
     /// beginning of computation. Replay supplies the recorded completion stamp.
@@ -230,12 +233,21 @@ impl Engine {
             "completion precedes processing"
         );
         for a in &mut self.accounts {
+            if let Some(check) = a.local.as_mut().and_then(|local| local.check.as_mut()) {
+                if let Some(event) = events.iter_mut().find(|e| e["type"] == "entry_check_started"
+                    && e["scenario_each_way_ms"] == a.latency_ms) {
+                    check.ready_ns += completed_ns - input.process_ns;
+                    event["at_ns"] = completed_ns.into();
+                    event["ready_ns"] = check.ready_ns.into();
+                }
+            }
             if let Some(attempt) = &mut a.attempt {
                 if let Some(p) = &mut attempt.pending {
                     if p.submitted_ns == input.process_ns && !p.arrived {
+                        let work_ns = completed_ns - p.submitted_ns;
+                        p.arrival_ns += work_ns;
+                        p.confirmation_ns += work_ns;
                         p.submitted_ns = completed_ns;
-                        p.arrival_ns = completed_ns + a.latency_ms * 1_000_000;
-                        p.confirmation_ns = completed_ns + 2 * a.latency_ms * 1_000_000;
                         if attempt.started_ns == input.process_ns {
                             attempt.started_ns = completed_ns;
                         }
@@ -252,6 +264,13 @@ impl Engine {
                             }
                         }
                     }
+                }
+            }
+        }
+        if self.config.local_timing.is_some() {
+            for event in &mut *events {
+                if let Some(ms) = event.as_object_mut().and_then(|o| o.remove("scenario_each_way_ms")) {
+                    event["scenario_arrival_ms"] = ms;
                 }
             }
         }
@@ -365,6 +384,9 @@ impl Engine {
             }
             InputKind::Close { reason } | InputKind::Stop { reason } => {
                 self.connected = false;
+                for a in &mut self.accounts {
+                    if let Some(local) = &mut a.local { local.check = None; }
+                }
                 for b in &mut self.books {
                     b.invalidate(reason);
                 }
@@ -487,12 +509,18 @@ impl Engine {
                     || a.attempt.is_some()
                     || a.entry_guard.is_some()
                 {
+                    if let Some(local) = &mut a.local { local.check = None; }
                     continue;
                 }
+                let checked = if let Some(local) = &mut a.local {
+                    if local.check.as_ref().is_some_and(|c| self.now < c.ready_ns) { continue; }
+                    local.check.take()
+                } else { None };
                 let mut choices = Vec::new();
                 for (r, s) in self.routes.iter().zip(&self.states) {
                     let forced = self.diagnostic.as_ref().is_some_and(|d| {
-                        d.route == r.id && self.now >= d.after_ns && !a.tried.contains_key(&r.id)
+                        d.route == r.id && self.now >= d.after_ns
+                            && (checked.is_some() || !a.tried.contains_key(&r.id))
                     });
                     if !forced && (self.diagnostic.is_some() || !s.net_bps.is_some_and(|v| v > 0.0))
                     {
@@ -551,7 +579,11 @@ impl Engine {
                         events.push(json!({"type":"account_eligibility_ended","at_ns":self.now,"scenario_each_way_ms":a.latency_ms,"route":r.id,"episode":state.1,"censored":s.net_bps.is_none()}));
                     }
                     state.0 = eligible;
-                    if forced || a.tried.get(&r.id) != Some(&state.1) {
+                    if let Some(c) = &checked {
+                        if c.route == r.id { plans.retain(|p| p.estimate.start == c.start); }
+                        else { plans.clear(); }
+                    }
+                    if checked.is_some() || forced || a.tried.get(&r.id) != Some(&state.1) {
                         choices.extend(plans.into_iter().map(|p| (r, state.1, p)));
                     }
                 }
@@ -564,6 +596,17 @@ impl Engine {
                         .then(a.estimate.start.cmp(&b.estimate.start))
                 });
                 if let Some((r, epoch, p)) = choices.into_iter().next() {
+                    if checked.is_none() {
+                        if let (Some(local), Some(t)) = (&mut a.local, &self.config.local_timing) {
+                            let ms = t.entry_check_ms[local.checks as usize % t.entry_check_ms.len()];
+                            local.checks += 1;
+                            let ready_ns = self.now + ms * 1_000_000;
+                            local.check = Some(crate::paper::EntryCheck { route: r.id.clone(), start: p.estimate.start, ready_ns });
+                            a.tried.insert(r.id.clone(), epoch);
+                            events.push(json!({"type":"entry_check_started","at_ns":self.now,"scenario_each_way_ms":a.latency_ms,"route":r.id,"ready_ns":ready_ns}));
+                            continue;
+                        }
+                    }
                     a.start_plan(
                         r,
                         epoch,
@@ -574,6 +617,8 @@ impl Engine {
                         self.now,
                         &mut events,
                     )?;
+                } else if let Some(c) = checked {
+                    events.push(json!({"type":"entry_check_expired","at_ns":self.now,"scenario_each_way_ms":a.latency_ms,"route":c.route}));
                 }
                 continue;
             }
@@ -689,6 +734,11 @@ impl Engine {
                         src["scope"].as_str().unwrap()
                     );
                     *self.stats.arrival_sources.entry(key).or_default() += 1;
+                    if self.config.local_timing.is_some() {
+                        let ages = self.stats.fill_ages.entry(event["scenario_each_way_ms"].as_u64().unwrap()).or_default();
+                        ages[0].record(src["price_age_ns"].as_u64().unwrap());
+                        ages[1].record(src["quantity_age_ns"].as_u64().unwrap());
+                    }
                 }
                 if matches!(
                     event["type"].as_str(),
@@ -933,6 +983,12 @@ impl Engine {
         if self.model_version >= 5 {
             report["model_period_accounts"] = json!(self.accounts.iter().map(|a| json!({"latency_ms":a.latency_ms,"period":a.model5,"completed":a.completed-a.model5.as_ref().map(|m|m.opening_completed).unwrap_or(a.completed),"failed":a.failed-a.model5.as_ref().map(|m|m.opening_failed).unwrap_or(a.failed),"unobservable":a.unobservable-a.model5.as_ref().map(|m|m.opening_unobservable).unwrap_or(a.unobservable)})).collect::<Vec<_>>());
             report["latency_note"] = "100/250/500 ms EACH way are sensitivity assumptions; Tokyo execution timing unverified; observed local processing/queue delays retained".into();
+        }
+        if let Some(t) = &self.config.local_timing {
+            report["local_timing"] = json!(t);
+            report["primary_arrival_ms"] = json!(self.accounts.iter().find(|a| a.latency_ms == 250).map(|a| a.latency_ms));
+            report["latency_note"] = "Local confirmation and account-check samples; latency_ms is assumed receipt-time arrival only".into();
+            report["arrival_book_age"] = json!(self.stats.fill_ages.iter().map(|(ms, a)| json!({"arrival_ms":ms,"price":a[0].report(),"quantity":a[1].report()})).collect::<Vec<_>>());
         }
         report
     }

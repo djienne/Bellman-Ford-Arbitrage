@@ -562,6 +562,11 @@ pub fn execute_model(
             break;
         }
         let visible = shadow.as_ref().map(|s| s.available(e, l)).unwrap_or(l.sz);
+        // Arrival stress only. Previously used lots count against the surviving displayed size.
+        let visible = if model >= 9 {
+            let pct = cfg.local_timing.as_ref().map_or(100, |t| t.surviving_depth_pct);
+            (visible - l.sz * Decimal::new(i64::from(100 - pct), 2)).max(Decimal::ZERO)
+        } else { visible };
         let q = floor((order.qty - fill.qty).min(visible), dp);
         if q <= Decimal::ZERO {
             continue;

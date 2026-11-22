@@ -3,6 +3,35 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, str::FromStr};
 
+/// September 30 local spot execution. The sample unit is an order, not a trade.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalTiming {
+    pub session: String,
+    pub confirmation_ms: Vec<u64>,
+    pub entry_check_ms: Vec<u64>,
+    pub surviving_depth_pct: u8,
+}
+
+impl LocalTiming {
+    /// Fixed SplitMix64 counter draw. A repeating six-order sequence would couple
+    /// measured delays to leg number on successive triangles.
+    pub fn confirmation_delay_ms(&self, ordinal: u64) -> u64 {
+        let mut x = ordinal.wrapping_add(1).wrapping_mul(0x9e3779b97f4a7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        self.confirmation_ms[((x ^ (x >> 31)) % self.confirmation_ms.len() as u64) as usize]
+    }
+    pub fn measured(surviving_depth_pct: u8) -> Self {
+        Self {
+            session: "spot-live-20260930-1350".into(),
+            confirmation_ms: vec![1437, 1576, 1310, 1829, 1830, 1388],
+            entry_check_ms: vec![967, 908],
+            surviving_depth_pct,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -12,6 +41,8 @@ pub struct Config {
     pub starting_usdc: Decimal,
     pub amounts_usdc: Vec<Decimal>,
     pub latency_ms: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_timing: Option<LocalTiming>,
     pub min_profit_bps: Decimal,
     pub dust_limit_usdc: Decimal,
     pub taker_fee_bps: Decimal,
@@ -37,6 +68,7 @@ impl Default for Config {
             starting_usdc: Decimal::from(10_000),
             amounts_usdc: [25, 100, 250, 1000].map(Decimal::from).to_vec(),
             latency_ms: vec![100, 250, 500],
+            local_timing: None,
             min_profit_bps: Decimal::from(5),
             // Formats 3–4 use this value-based dust policy; model 5 uses sub-lots.
             dust_limit_usdc: Decimal::ZERO,
@@ -90,6 +122,13 @@ impl Config {
             !self.latency_ms.is_empty() && self.latency_ms.iter().all(|v| *v <= 60_000),
             "invalid latency"
         );
+        if let Some(t) = &self.local_timing {
+            let arrival = *self.latency_ms.iter().max().unwrap();
+            ensure!(!t.session.is_empty() && !t.confirmation_ms.is_empty()
+                && t.confirmation_ms.iter().all(|v| *v > arrival && *v <= 60_000)
+                && !t.entry_check_ms.is_empty() && t.entry_check_ms.iter().all(|v| (1..=60_000).contains(v))
+                && (1..=100).contains(&t.surviving_depth_pct), "invalid local paper timing profile");
+        }
         let mut ls = self.latency_ms.clone();
         ls.sort();
         ls.dedup();

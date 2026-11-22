@@ -2599,6 +2599,60 @@ fn model7_plans_on_shadow_depth_keeps_affordable_lots_and_clamps_trims() {
 }
 
 #[test]
+fn local_ioc_rechecks_entry_and_funds_cleanup_only_after_confirmation() {
+    use bellman_arb::config::LocalTiming;
+    let cfg = Config { local_timing: Some(LocalTiming::measured(50)), ..config() };
+    let setup = || {
+        let mut e = Engine::new(cfg.clone(), universe(&cfg), None).unwrap();
+        e.model_version = 9;
+        step(&mut e, 0, InputKind::Open);
+        for (m,b,a) in [(0,"9.99","10"),(1,"2.02","2.021"),(2,"5","5.001")] {
+            step(&mut e, m as u64 + 1, InputKind::Frame{text:raw(m,b,a,"1000",1)});
+        }
+        assert!(e.accounts[0].attempt.is_none());
+        e
+    };
+    let mut expired = setup();
+    step(&mut expired, 10, InputKind::Frame{text:raw(1,"1.99","2.10","1000",2)});
+    let check = expired.deadline().unwrap();
+    let rejected = step(&mut expired, check, InputKind::Clock);
+    assert!(rejected.iter().any(|v| v["type"]=="entry_check_expired"));
+    assert!(expired.accounts[0].attempt.is_none());
+
+    let mut e = setup();
+    let check = e.deadline().unwrap();
+    let input = input(&e,check,InputKind::Clock);
+    let mut events = e.step(&input).unwrap();
+    e.complete_step(&input,check+123,&mut events).unwrap();
+    let arrival = e.deadline().unwrap();
+    assert_eq!(arrival,check+123+250_000_000);
+    let update = |size,time| InputKind::Frame{text:raw(0,"9.99","10",size,time)};
+    step(&mut e,arrival-1,update("6",2));
+    // Later data cannot enlarge this 3-lot fill. It arrives on the same engine step.
+    let filled = step(&mut e,arrival+1,update("6",3));
+    let fill = &filled.iter().find(|v| v["type"]=="arrived").unwrap()["data"]["fill"];
+    assert_eq!(dec(fill["qty"].as_str().unwrap()).unwrap(), Decimal::from(3));
+    assert_eq!(fill["source"]["price_receipt_ns"], arrival-1);
+    let a = &e.accounts[0];
+    let attempt = a.attempt.as_ref().unwrap();
+    let pending = attempt.pending.as_ref().unwrap();
+    assert!(!attempt.holdings.contains_key(&1) || attempt.holdings[&1] == Decimal::ZERO);
+    let confirm = pending.confirmation_ns;
+    assert_eq!(confirm,check+123+cfg.local_timing.as_ref().unwrap().confirmation_delay_ms(0)*1_000_000);
+    let restored: bellman_arb::paper::Account = serde_json::from_value(serde_json::to_value(a).unwrap()).unwrap();
+    assert_eq!(restored.deadline(),Some(confirm));
+    let repeat = quantity::execute_model(&pending.order,&e.books[0],&e.universe,&cfg,arrival+1,Some(&mut restored.shadow.clone()),9).unwrap();
+    assert_eq!(repeat.qty,Decimal::ZERO);
+    e.accounts[0] = restored;
+    assert!(step(&mut e,confirm-1,InputKind::Clock).iter().all(|v| v["type"]!="submitted"));
+    let events = step(&mut e,confirm,InputKind::Clock);
+    assert!(events.iter().any(|v| v["type"]=="confirmed"));
+    let cleanup = &events.iter().find(|v| v["type"]=="submitted").unwrap()["data"]["order"];
+    assert_eq!(cleanup["edge"]["buy"],false);
+    assert_eq!(dec(cleanup["qty"].as_str().unwrap()).unwrap(), Decimal::from(3));
+}
+
+#[test]
 fn model8_skips_entries_whose_first_book_expires_before_arrival() {
     // 2026-11-08: a 250 ms account entered on an 830 ms old book with a 1000 ms limit;
     // no newer frame came, the arrival fill was unknowable and the account froze for good.

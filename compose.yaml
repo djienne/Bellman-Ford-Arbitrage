@@ -7,6 +7,7 @@ services:
     cpus: 1
     image: bellman-hyperliquid:local
     build: .
+    command: [run, --local-timing]
     container_name: bellman-hyperliquid-screener
     environment:
       HL_PUBLIC_WS: ws://hyperliquid-data-hub:8766/ws?consumer=bellman-spot

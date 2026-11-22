@@ -73,7 +73,24 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EntryCheck {
+    pub route: String,
+    pub start: Decimal,
+    pub ready_ns: u64,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct LocalAccount {
+    pub orders: u64,
+    pub checks: u64,
+    pub check: Option<EntryCheck>,
+    pub route_profit: BTreeMap<String, Decimal>,
+    pub cleanup_orders: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Account {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalAccount>,
     pub latency_ms: u64,
     pub balances: Balances,
     pub paused: Option<String>,
@@ -93,6 +110,7 @@ pub struct Account {
 impl Account {
     pub fn new(latency_ms: u64, cfg: &Config, usdc: u32) -> Self {
         Self {
+            local: cfg.local_timing.as_ref().map(|_| LocalAccount::default()),
             latency_ms,
             balances: Balances::from([(usdc, cfg.starting_usdc)]),
             paused: None,
@@ -205,16 +223,22 @@ impl Account {
             now,
             json!({"route":r.id,"amount":start,"free_usdc":amount(&self.balances,u.usdc)}),
         );
-        self.submit(order, now, out);
+        self.submit(order, cfg, now, out);
         Ok(())
     }
-    fn submit(&mut self, order: Order, now: u64, out: &mut Vec<Value>) {
+    fn submit(&mut self, order: Order, cfg: &Config, now: u64, out: &mut Vec<Value>) {
         let d = self.latency_ms * 1_000_000;
+        let confirm = if let (Some(local), Some(t)) = (&mut self.local, &cfg.local_timing) {
+            let ms = t.confirmation_delay_ms(local.orders);
+            local.orders += 1;
+            local.cleanup_orders += u64::from(self.attempt.as_ref().and_then(|a| a.sizing.as_ref()).is_some_and(|s| s.cleanup));
+            ms * 1_000_000
+        } else { 2 * d };
         let pending = Pending {
             order,
             submitted_ns: now,
             arrival_ns: now + d,
-            confirmation_ns: now + 2 * d,
+            confirmation_ns: now + confirm,
             arrived: false,
             fill: None,
             unobservable: false,
@@ -385,7 +409,7 @@ impl Account {
             );
             match order {
                 Ok(o) => {
-                    self.submit(o, now, out);
+                    self.submit(o, cfg, now, out);
                     return Ok(());
                 }
                 Err(error) => {
@@ -451,6 +475,7 @@ impl Account {
         self.log(out,"attempt_ended",now,json!({"route":a.route,"status":status,"duration_ns":now-a.started_ns,"cash_change_usdc":pnl,"included_in_performance":!a.tainted,"holdings":a.holdings,"balances":self.balances,"paused":self.paused}));
     }
     pub fn interrupt(&mut self, why: &str) {
+        if let Some(local) = &mut self.local { local.check = None; }
         if self
             .attempt
             .as_ref()
@@ -664,7 +689,7 @@ impl Account {
                 now,
             ) {
                 Ok(order) => {
-                    self.submit(order, now, out);
+                    self.submit(order, cfg, now, out);
                     return Ok(());
                 }
                 Err(e) => self.log(
@@ -735,7 +760,7 @@ impl Account {
                 retry.submitted += 1;
                 let count = retry.submitted;
                 self.log(out,"residual_cleanup",now,json!({"purpose":"FrontendMarket","reduce_only":false,"token":token,"remaining":qty,"quantity":order.qty,"limit":order.limit,"submission_in_opportunity":count}));
-                self.submit(order, now, out);
+                self.submit(order, cfg, now, out);
                 return Ok(());
             }
         }
@@ -765,6 +790,11 @@ impl Account {
             .sum();
         for (&t, &q) in &a.holdings {
             add(&mut self.balances, t, q);
+        }
+        if let Some(local) = &mut self.local {
+            if !s.recovery && !a.tainted {
+                *local.route_profit.entry(a.route.clone()).or_default() += cash - debit;
+            }
         }
         let m = self.model5.as_mut().unwrap();
         m.cash_change += cash;

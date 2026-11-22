@@ -59,6 +59,11 @@ async fn execute(args: &[String]) -> Result<()> {
         #[cfg(not(feature = "live"))]
         bail!("live commands require an explicit build with --features live");
     }
+    let local = args.iter().any(|s| s == "--local-timing");
+    let stress = args.iter().any(|s| s == "--surviving-depth-pct");
+    anyhow::ensure!(!stress || (local && command == "replay"), "depth stress requires replay --local-timing");
+    let pct = if stress { option(args, "--surviving-depth-pct").context("missing depth percentage")?.parse::<u8>()? } else { 100 };
+    let profile = local.then(|| bellman_arb::config::LocalTiming::measured(pct));
     if command == "replay" {
         let dir = args.get(1).context(
             "usage: bellman-arb replay RUN_DIRECTORY [--latency-ms 100,250,500] [--verify]",
@@ -76,7 +81,7 @@ async fn execute(args: &[String]) -> Result<()> {
             .transpose()?;
         anyhow::ensure!(
             !args.iter().any(|a| a == "--execution-model") || execution_model.is_some(),
-            "execution model requires 3, 4, 5, 6, 7 or 8"
+            "execution model requires 3 through 9"
         );
         anyhow::ensure!(
             !args.iter().any(|a| a == "--new-paper-epoch"),
@@ -117,8 +122,8 @@ async fn execute(args: &[String]) -> Result<()> {
             || quote_age.is_some()
             || depth_age.is_some()
             || diagnostic.is_some()
-            || execution_model.is_some();
-        let engine = journal::replay_model(
+            || execution_model.is_some() || local;
+        let engine = journal::replay_timing(
             Path::new(dir),
             lat,
             verify,
@@ -126,6 +131,7 @@ async fn execute(args: &[String]) -> Result<()> {
             depth_age,
             diagnostic,
             execution_model,
+            profile,
         )?;
         let mut report = engine.report();
         if alternative {
@@ -161,9 +167,11 @@ async fn execute(args: &[String]) -> Result<()> {
     if command == "run" && root.join("RECORDING_LIMIT_REACHED").exists() {
         bail!("recording limit marker present; resolve storage explicitly");
     }
-    let cfg = Config::load(Path::new(
+    let mut cfg = Config::load(Path::new(
         &option(&args, "--config").unwrap_or_else(|| "config.toml".into()),
     ))?;
+    if local { cfg.local_timing = profile; }
+    cfg.validate()?;
     let force = option(args, "--reconnect-after")
         .map(|s| s.parse::<u64>())
         .transpose()?;
@@ -202,6 +210,8 @@ async fn execute(args: &[String]) -> Result<()> {
         !fresh_epoch || reconcile.is_none(),
         "new epoch cannot reconcile a predecessor account"
     );
+    anyhow::ensure!(fresh_epoch || prior_manifest.as_ref().is_none_or(|m| m.config.local_timing == cfg.local_timing),
+        "changing the local timing profile requires a new paper epoch");
     // A reboot may bring Docker up before DNS/networking. Transient public-API
     // failures retry; malformed metadata and recovery failures remain blocked.
     let mut discovery_backoff = 1;
@@ -262,14 +272,14 @@ async fn execute(args: &[String]) -> Result<()> {
     }
     let created = hyperliquid::utc_ns();
     let mut engine = Engine::new(cfg.clone(), u.clone(), accounts)?;
-    engine.model_version = 8;
+    engine.model_version = if cfg.local_timing.is_some() { 9 } else { 8 };
     for a in &mut engine.accounts {
         a.upgrade(5, None, u.usdc);
     }
     engine.paper_epoch = epoch.clone();
     engine.predecessor_run_id = predecessor.clone();
     let manifest = Manifest {
-        format: 9, // model 8; frames carrying hub references are stored as references
+        format: engine.model_version + 1,
         observer_only: false,
         run_id: format!("run-{created}"),
         created_utc_ns: created,
@@ -290,7 +300,7 @@ async fn execute(args: &[String]) -> Result<()> {
         std::fs::remove_file(root.join("blocked.json"))?;
     }
     println!(
-        "Public spot screener: {} markets, {} cycles; depth {} levels; paper latencies {:?} ms EACH way; {}",
+        "Public spot screener: {} markets, {} cycles; depth {} levels; paper arrival delays {:?} ms; {}",
         engine.selected_coins().len(),
         engine.routes.len(),
         if cfg.l2_fast { 5 } else { 20 },
@@ -435,9 +445,10 @@ async fn execute(args: &[String]) -> Result<()> {
         }
         if now - last_summary >= 60_000_000_000 {
             let report = engine.report();
+            let latency_key = if cfg.local_timing.is_some() { "assumed_arrival_ms" } else { "latency_each_way_ms" };
             println!(
                 "{}",
-                json!({"elapsed_s":now/1_000_000_000,"books":engine.stats.accepted_books,"coverage":report["coverage"],"deadline_dispatch_lag":report["deadline_dispatch_lag"],"observable_routes":report["observable_routes"],"eligible_routes":report["size_eligible_routes"],"positive_episodes":report["positive_episodes"],"receipt_to_decision":report["receipt_to_decision"],"accounts":engine.accounts.iter().map(|a|json!({"latency_each_way_ms":a.latency_ms,"balances":a.balances,"reserved":a.attempt.as_ref().map(|x|x.start),"completed":a.completed,"paused":a.paused,"entry_guard":a.entry_guard})).collect::<Vec<_>>()})
+                json!({"elapsed_s":now/1_000_000_000,"books":engine.stats.accepted_books,"coverage":report["coverage"],"deadline_dispatch_lag":report["deadline_dispatch_lag"],"observable_routes":report["observable_routes"],"eligible_routes":report["size_eligible_routes"],"positive_episodes":report["positive_episodes"],"receipt_to_decision":report["receipt_to_decision"],"accounts":engine.accounts.iter().map(|a|json!({(latency_key):a.latency_ms,"balances":a.balances,"reserved":a.attempt.as_ref().map(|x|x.start),"completed":a.completed,"paused":a.paused,"entry_guard":a.entry_guard})).collect::<Vec<_>>()})
             );
             if let Err(e) = journal.summary(report) {
                 failure = Some(e);

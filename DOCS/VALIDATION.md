@@ -2,6 +2,30 @@
 
 Chronological evidence, 28–30 September 2026. Each section's counts, quotas, paths and source hashes describe that dated run. The initial public tests were paper-only; the later [bounded live tests](#bounded-mainnet-spot-execution-30-september-2026) and [residual cleanup retest](#residual-sizing-and-immediate-real-cleanup-30-september-2026) used real orders. None establishes profitable live arbitrage. Current operating instructions are in the [README](../README.md).
 
+## Local paper timing calibration — 22 November 2026
+
+The training journal `spot-live-20260930-1350` yields six comparable prepared-to-terminal forward IOC times of 1,437, 1,576, 1,310, 1,829, 1,830, and 1,388 ms. Four other resolutions were classified separately: a post-only cancel, deliberately noncrossing IOC, discarded-response probe, and recovery unwind. The last included forward order was confirmed before the controlled stop. Two back-to-back cycle transitions gave 967 and 908 ms from previous completion to the next entry estimate. These are proxies for the local entry check and revaluation.
+
+Held out the later session `spot-residual-20260930-153531` (six forward IOCs, two cleanup sells). Fixed 500 ms confirmation had **698 ms mean absolute error**. The deterministic empirical draws had **318 ms** error and all eight predictions were slow. Averaging the absolute errors over every possible individual training draw gives **368 ms**. The production fill calculation at an assumed 250 ms arrival matched **8/8 quantities and 6/8 VWAPs**. The other two paper prices favored the strategy: HYPE buy 86.023 vs 86.028 actual, HYPE sell 86.038 vs 86.037. The comparison uses the last locally available book at modeled arrival. Apparent first exchange fill minus local send was 589–743 ms and includes unknown inter-clock offset. The sample contains only fully filled orders. It cannot calibrate the surviving-depth fraction or congestion tails.
+
+The frozen November model-8 run `run-1794959842940811757` covers closed segments 00000 through 00094, starting from its original 10,000 USDC per account. Each timing comparison processed 25,538,223 frames and accepted 25,517,972 book updates. Ordinary strategy entries were enabled throughout. Each row is an independent account.
+
+| Surviving size | Arrival ms | Completed / failed / excluded | Cleanup orders | Cash change USDC | Adjusted closed profit USDC |
+|---:|---:|---:|---:|---:|---:|
+| 100% | 100 | 34 / 17 / 0 | 58 | +19.42 | +16.01 |
+| 100% | 250 | 28 / 22 / 3 | 71 | +22.77 | +17.45 |
+| 100% | 500 | 30 / 7 / 3 | 51 | +34.68 | +29.58 |
+| 75% | 100 | 25 / 23 / 0 | 63 | +20.57 | +17.38 |
+| 75% | 250 | 21 / 28 / 3 | 82 | +28.51 | +22.37 |
+| 75% | 500 | 22 / 75 / 2 | 107 | −7.15 | −10.51 |
+| 50% | 100 | 15 / 41 / 3 | 76 | +10.26 | +6.24 |
+| 50% | 250 | 12 / 42 / 3 | 70 | +10.18 | +6.24 |
+| 50% | 500 | 13 / 82 / 2 | 104 | −34.31 | −37.47 |
+
+All nine accounts ended with zero unresolved exposure. The primary 250 ms account at 100% surviving size submitted 233 orders. Median quantity age at arrival was 247 ms, p99 593 ms. The USDC → USDE → HYPE → USDC route contributed +16.93 of the +17.45 USDC. At 500 ms arrival that route alone went from +29.57 to −34.02 USDC when surviving size fell to 50%. The scenarios select different attempts and carry different inventory, so profit need not vary monotonically. These are paper sensitivity results.
+
+The original model-8 replay verified every journal event on this prefix and reproduced +21.6840922301386 USDC adjusted at 250 ms (59 completed, 34 failed, 7 excluded). An independent 75-second model-9 direct-feed run accepted 4,925 books with zero invalid frames. Its verified replay matched all 42 report fields. The all-features release suite passed 85 checks. Normal Compose startup restored all three accounts exactly from the new `local-timing-2026-11-22` epoch checkpoint.
+
 ## Initial paper smoke — 28 September 2026
 
 - Ten-minute smoke: `runs/smoke-final/run-1790622687314035991`, beginning at 19:11:27 UTC, 600.0016 seconds of monotonic engine time, clean exit 0. Controlled reconnect at approximately 300 seconds; two successful connections.
