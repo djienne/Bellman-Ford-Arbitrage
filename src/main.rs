@@ -68,7 +68,7 @@ async fn execute(args: &[String]) -> Result<()> {
         let dir = args.get(1).context(
             "usage: bellman-arb replay RUN_DIRECTORY [--latency-ms 100,250,500] [--verify]",
         )?;
-        let lat = option(&args, "--latency-ms")
+        let latency_ms = option(args, "--latency-ms")
             .map(|s| {
                 s.split(',')
                     .map(str::parse)
@@ -87,14 +87,10 @@ async fn execute(args: &[String]) -> Result<()> {
             !args.iter().any(|a| a == "--new-paper-epoch"),
             "new epoch is run-only"
         );
-        anyhow::ensure!(
-            !verify || lat.is_none(),
-            "verification requires recorded latencies"
-        );
-        let quote_age = option(&args, "--quote-age-ms")
+        let quote_age_ms = option(args, "--quote-age-ms")
             .map(|s| s.parse())
             .transpose()?;
-        let depth_age = option(&args, "--depth-age-ms")
+        let depth_age_ms = option(args, "--depth-age-ms")
             .map(|s| s.parse())
             .transpose()?;
         let diagnostic = option(args, "--force-route")
@@ -118,21 +114,17 @@ async fn execute(args: &[String]) -> Result<()> {
                     && option(args, "--force-after-ns").is_none()),
             "force options require a route"
         );
-        let alternative = lat.is_some()
-            || quote_age.is_some()
-            || depth_age.is_some()
-            || diagnostic.is_some()
-            || execution_model.is_some() || local;
-        let engine = journal::replay_timing(
-            Path::new(dir),
-            lat,
+        let options = journal::ReplayOptions {
             verify,
-            quote_age,
-            depth_age,
+            latency_ms,
+            quote_age_ms,
+            depth_age_ms,
             diagnostic,
             execution_model,
-            profile,
-        )?;
+            local_timing: profile,
+        };
+        let alternative = options.is_counterfactual();
+        let engine = journal::replay_with_options(Path::new(dir), options)?;
         let mut report = engine.report();
         if alternative {
             report["additional_timer_processing_assumption_ns"] = 0.into();

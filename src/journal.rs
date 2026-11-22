@@ -1,5 +1,5 @@
 use crate::{
-    config::Config,
+    config::{Config, LocalTiming},
     engine::{Diagnostic, Engine, Input, InputKind},
     market::Universe,
     paper::Account,
@@ -58,8 +58,9 @@ fn record_bytes(record: &Record, format: u32) -> Result<Vec<u8>> {
     let mut stored = serde_json::to_value(record)?;
     if format >= 6 {
         if let InputKind::Frame { text } = &record.input.event {
-            let frame: Value = serde_json::from_str(text)?;
-            if let Some(reference) = frame.get("_hub") {
+            // Invalid frame text is evidence too. Keep it verbatim for the engine on replay.
+            let frame = serde_json::from_str::<Value>(text).ok();
+            if let Some(reference) = frame.as_ref().and_then(|v| v.get("_hub")) {
                 stored["input"]["event"]["text"] = serde_json::to_string(&serde_json::json!({"_hub_ref":reference}))?.into();
             }
         }
@@ -78,7 +79,10 @@ impl ArchiveReader {
     fn hydrate(&mut self, event: &mut InputKind) -> Result<()> {
         let InputKind::Frame { text } = event else { return Ok(()) };
         if !text.starts_with("{\"_hub_ref\":") { return Ok(()) }
-        let value: Value = serde_json::from_str(text)?;
+        // An incomplete raw frame can begin with the same prefix as a stored reference.
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            return Ok(());
+        };
         let reference = &value["_hub_ref"];
         let partition = reference["partition"].as_str().context("missing archive partition")?;
         let id = reference["event_id"].as_str().context("missing archive event ID")?;
@@ -149,6 +153,8 @@ mod central_tests {
         reader.cache.push_back((key, std::collections::HashMap::new()));
         let mut missing: Record = serde_json::from_slice(&bytes).unwrap();
         assert!(reader.hydrate(&mut missing.input.event).unwrap_err().to_string().contains("unavailable or expired"));
+        let mut incomplete_reference = InputKind::Frame { text: r#"{"_hub_ref":{}}"#.into() };
+        assert!(reader.hydrate(&mut incomplete_reference).unwrap_err().to_string().contains("missing archive partition"));
         let legacy: Record = serde_json::from_slice(&record_bytes(&record, 5).unwrap()).unwrap();
         assert!(matches!(legacy.input.event, InputKind::Frame { text } if text == original));
     }
@@ -488,62 +494,51 @@ fn writer(
         }
     }
 }
+
+/// By default, replay uses the tape's recorded assumptions and starting accounts.
+#[derive(Default)]
+pub struct ReplayOptions {
+    pub verify: bool,
+    pub latency_ms: Option<Vec<u64>>,
+    pub quote_age_ms: Option<u64>,
+    pub depth_age_ms: Option<u64>,
+    pub diagnostic: Option<Diagnostic>,
+    pub execution_model: Option<u32>,
+    pub local_timing: Option<LocalTiming>,
+}
+
+impl ReplayOptions {
+    pub fn is_counterfactual(&self) -> bool {
+        self.latency_ms.is_some()
+            || self.quote_age_ms.is_some()
+            || self.depth_age_ms.is_some()
+            || self.diagnostic.is_some()
+            || self.execution_model.is_some()
+            || self.local_timing.is_some()
+    }
+}
+
 pub fn replay(dir: &Path, latencies: Option<Vec<u64>>, verify: bool) -> Result<Engine> {
-    replay_with_ages(dir, latencies, verify, None, None)
+    let options = ReplayOptions { latency_ms: latencies, verify, ..Default::default() };
+    replay_with_options(dir, options)
 }
-pub fn replay_with_ages(
-    dir: &Path,
-    latencies: Option<Vec<u64>>,
-    verify: bool,
-    quote_ms: Option<u64>,
-    depth_ms: Option<u64>,
-) -> Result<Engine> {
-    replay_options(dir, latencies, verify, quote_ms, depth_ms, None)
-}
-pub fn replay_options(
-    dir: &Path,
-    latencies: Option<Vec<u64>>,
-    verify: bool,
-    quote_ms: Option<u64>,
-    depth_ms: Option<u64>,
-    diagnostic: Option<Diagnostic>,
-) -> Result<Engine> {
-    replay_model(dir, latencies, verify, quote_ms, depth_ms, diagnostic, None)
-}
-pub fn replay_model(
-    dir: &Path,
-    latencies: Option<Vec<u64>>,
-    verify: bool,
-    quote_ms: Option<u64>,
-    depth_ms: Option<u64>,
-    diagnostic: Option<Diagnostic>,
-    model: Option<u32>,
-) -> Result<Engine> {
-    replay_timing(dir, latencies, verify, quote_ms, depth_ms, diagnostic, model, None)
-}
-pub fn replay_timing(
-    dir: &Path, latencies: Option<Vec<u64>>, verify: bool, quote_ms: Option<u64>,
-    depth_ms: Option<u64>, diagnostic: Option<Diagnostic>, model: Option<u32>,
-    local: Option<crate::config::LocalTiming>,
-) -> Result<Engine> {
+
+pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine> {
+    let alternative = options.is_counterfactual();
+    let model = options.execution_model;
     ensure!(
         model.is_none_or(|m| matches!(m, 3..=9)),
         "execution model must be 3 through 9"
     );
-    let alternative = latencies.is_some()
-        || quote_ms.is_some()
-        || depth_ms.is_some()
-        || diagnostic.is_some()
-        || model.is_some() || local.is_some();
     ensure!(
-        !verify || !alternative,
+        !options.verify || !alternative,
         "verification requires recorded assumptions and no forced entry"
     );
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
     ensure!(matches!(m.format, 1..=10), "unsupported recording format");
     let mut cfg = m.config;
-    if let Some(t) = local {
+    if let Some(t) = options.local_timing {
         ensure!(model.is_none_or(|v| v == 9), "local timing requires model 9");
         cfg.local_timing = Some(t);
     } else if model.is_some_and(|v| v < 9) {
@@ -551,13 +546,13 @@ pub fn replay_timing(
     }
     let counterfactual_model = model.unwrap_or_else(|| if cfg.local_timing.is_some() { 9 } else { model_of(m.format).max(4) });
     ensure!(counterfactual_model != 9 || cfg.local_timing.is_some(), "model 9 requires local timing samples");
-    if let Some(ms) = quote_ms {
+    if let Some(ms) = options.quote_age_ms {
         cfg.quote_age_ms = ms;
     }
-    if let Some(ms) = depth_ms {
+    if let Some(ms) = options.depth_age_ms {
         cfg.depth_age_ms = ms;
     }
-    if let Some(ls) = latencies {
+    if let Some(ls) = options.latency_ms {
         cfg.latency_ms = ls;
     }
     let initial = if alternative {
@@ -584,7 +579,7 @@ pub fn replay_timing(
         engine.paper_epoch = m.paper_epoch;
         engine.predecessor_run_id = m.predecessor_run_id;
     }
-    if let Some(d) = &diagnostic {
+    if let Some(d) = &options.diagnostic {
         ensure!(
             engine.routes.iter().any(|r| r.id == d.route),
             "unknown diagnostic route"
@@ -594,7 +589,7 @@ pub fn replay_timing(
             "invalid diagnostic amount"
         );
     }
-    engine.diagnostic = diagnostic;
+    engine.diagnostic = options.diagnostic;
     let mut hot = crate::hot::Core::new(&engine.universe, &engine.routes, &engine.config);
     let mut rates = Vec::with_capacity(engine.routes.len());
     let files = event_files(dir)?;
@@ -650,7 +645,7 @@ pub fn replay_timing(
             };
             engine.complete_step(&rec.input, rec.completed_ns, &mut events)?;
             available = rec.completed_ns;
-            if verify {
+            if options.verify {
                 if let Some(c) = rec
                     .events
                     .iter()

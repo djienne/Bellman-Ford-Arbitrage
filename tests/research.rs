@@ -2,7 +2,7 @@ use bellman_arb::{
     book::{self, Book},
     config::{dec, Config},
     engine::{Engine, Input, InputKind},
-    journal::{Journal, Manifest, Record},
+    journal::{self, Journal, Manifest, Record, ReplayOptions},
     market::{negative_cycle, Universe},
     quantity::{self, Shadow},
 };
@@ -459,13 +459,31 @@ fn recorded_v3_rotating(rotate_bytes: u64) -> (std::path::PathBuf, std::path::Pa
         rotate_bytes,
         ..config()
     };
+    let mut kinds = vec![(0, InputKind::Open)];
+    for (m, b, a) in [(0, "9.99", "10"), (1, "2", "2.01"), (2, "5", "5.001")] {
+        kinds.push((
+            m as u64 + 1,
+            InputKind::Frame {
+                text: raw(m, b, a, "1000", 1),
+            },
+        ));
+    }
+    kinds.push((2_000_000_000, InputKind::Stop { reason: "test complete".into() }));
+    record_run(cfg, 3, kinds)
+}
+
+fn record_run(
+    cfg: Config,
+    format: u32,
+    kinds: impl IntoIterator<Item = (u64, InputKind)>,
+) -> (std::path::PathBuf, std::path::PathBuf, Engine) {
     let u = universe(&cfg);
     let root =
-        std::env::temp_dir().join(format!("bellman-v3-{}", bellman_arb::hyperliquid::utc_ns()));
+        std::env::temp_dir().join(format!("bellman-run-{}", bellman_arb::hyperliquid::utc_ns()));
     let journal = Journal::open(
         &root,
         Manifest {
-            format: 3,
+            format,
             observer_only: false,
             run_id: "run-1".into(),
             created_utc_ns: 0,
@@ -482,23 +500,10 @@ fn recorded_v3_rotating(rotate_bytes: u64) -> (std::path::PathBuf, std::path::Pa
     .unwrap();
     let dir = journal.dir.clone();
     let mut e = Engine::new(cfg, u, None).unwrap();
-    let mut kinds = vec![(0, InputKind::Open)];
-    for (m, b, a) in [(0, "9.99", "10"), (1, "2", "2.01"), (2, "5", "5.001")] {
-        kinds.push((
-            m as u64 + 1,
-            InputKind::Frame {
-                text: raw(m, b, a, "1000", 1),
-            },
-        ));
-    }
-    kinds.push((
-        2_000_000_000,
-        InputKind::Stop {
-            reason: "test complete".into(),
-        },
-    ));
+    e.model_version = journal::model_of(format);
     for (now, kind) in kinds {
-        let x = input(&e, now, kind);
+        let generation = e.generation + u64::from(matches!(kind, InputKind::Open));
+        let x = Input { generation, ..input(&e, now, kind) };
         let mut events = e.step(&x).unwrap();
         e.complete_step(&x, now, &mut events).unwrap();
         if matches!(x.event, InputKind::Frame { .. }) {
@@ -521,6 +526,34 @@ fn recorded_v3_rotating(rotate_bytes: u64) -> (std::path::PathBuf, std::path::Pa
     report["recovery"] = bellman_arb::journal::checkpoint("run-1", &e);
     journal.finish(report).unwrap();
     (root, dir, e)
+}
+
+#[test]
+fn malformed_frame_survives_recording_reconnect_and_verified_replay() {
+    use std::io::BufRead;
+    let cfg = Config {
+        local_timing: Some(bellman_arb::config::LocalTiming::measured(100)),
+        ..config()
+    };
+    let incomplete = r#"{"_hub_ref":"#;
+    let (root, dir, recorded) = record_run(cfg, 10, [
+        (0, InputKind::Open),
+        (1, InputKind::Frame { text: incomplete.into() }),
+        (2, InputKind::Close { reason: "invalid frame".into() }),
+        (3, InputKind::Open),
+        (4, InputKind::Frame { text: raw(0, "9.99", "10", "1000", 1) }),
+        (5, InputKind::Stop { reason: "test complete".into() }),
+    ]);
+    let mut lines = journal::open_segment(&dir.join("events-00000.jsonl")).unwrap().lines();
+    let invalid: Record = serde_json::from_str(&lines.nth(1).unwrap().unwrap()).unwrap();
+    assert!(matches!(&invalid.input.event, InputKind::Frame { text } if text == incomplete));
+    assert!(invalid.events.iter().any(|v| v["type"] == "invalid_frame"));
+    let replay = journal::replay(&dir, None, true).unwrap();
+    assert_eq!(replay.stats.invalid, 1);
+    assert_eq!(replay.stats.reconnects, 2);
+    assert_eq!(replay.stats.accepted_books, 1);
+    assert_eq!(replay.report(), recorded.report());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -596,10 +629,8 @@ fn v4_epochs_preserve_predecessor_and_never_repeat_funding() {
                 .2
         );
         assert_eq!(std::fs::read(prior.join("final.json")).unwrap(), original);
-        assert!(
-            bellman_arb::journal::replay_model(&dir, None, true, None, None, None, Some(4))
-                .is_err()
-        );
+        let options = ReplayOptions { verify: true, execution_model: Some(4), ..Default::default() };
+        assert!(journal::replay_with_options(&dir, options).is_err());
         previous = dir;
     }
     assert!(bellman_arb::journal::paper_epoch(&root, Some(&previous), Some("epoch4")).is_err());
@@ -633,9 +664,8 @@ fn clean_checkpoint_and_forced_negative_replay_use_real_accounting() {
         amount: Decimal::from(100),
         after_ns: 0,
     };
-    let diagnostic =
-        bellman_arb::journal::replay_options(&dir, None, false, None, None, Some(force.clone()))
-            .unwrap();
+    let options = ReplayOptions { diagnostic: Some(force.clone()), ..Default::default() };
+    let diagnostic = journal::replay_with_options(&dir, options).unwrap();
     assert_eq!(diagnostic.accounts[0].completed, 1);
     assert!(diagnostic.accounts[0].realized_usdc < Decimal::ZERO);
     assert_eq!(diagnostic.accounts[0].tried.len(), 1);
@@ -644,9 +674,8 @@ fn clean_checkpoint_and_forced_negative_replay_use_real_accounting() {
         .diagnostic_journal
         .iter()
         .any(|v| v["type"] == "confirmed"));
-    assert!(
-        bellman_arb::journal::replay_options(&dir, None, true, None, None, Some(force)).is_err()
-    );
+    let options = ReplayOptions { verify: true, diagnostic: Some(force), ..Default::default() };
+    assert!(journal::replay_with_options(&dir, options).is_err());
     let path = dir.join("final.json");
     let mut corrupt: Value = serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
     corrupt["accounts"][0]["balances"]["0"] = "999999".into();

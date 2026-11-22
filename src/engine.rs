@@ -790,47 +790,35 @@ impl Engine {
             }
         }
         s.valid_until_ns = if valid { valid_until } else { self.now };
-        s.eligibility_until_ns = r
-            .edges
-            .iter()
-            .map(|e| {
-                self.books[e.market]
-                    .depth
-                    .as_ref()
-                    .map(|d| d.receipt_ns + self.config.depth_age_ms * 1_000_000)
-                    .unwrap_or(0)
-            })
-            .min()
-            .unwrap_or(0)
-            .min(s.valid_until_ns);
-        s.depth_observable = valid
-            && r.edges
-                .iter()
-                .all(|e| self.books[e.market].depth(self.now, &self.config).is_ok());
         if self.model_version >= 4 {
-            let views: Option<Vec<_>> = r
+            s.eligibility_until_ns = s.valid_until_ns;
+            s.depth_observable = valid;
+            for e in &r.edges {
+                let Ok(view) = self.books[e.market]
+                    .execution_side(e.buy, self.now, &self.config, None, self.model_version)
+                else {
+                    s.eligibility_until_ns = self.now.min(s.valid_until_ns);
+                    s.depth_observable = false;
+                    break;
+                };
+                let expires = view.observation.receipt_ns + self.config.depth_age_ms * 1_000_000;
+                s.eligibility_until_ns = s.eligibility_until_ns.min(expires);
+                s.depth_observable &= view.scope == "l2";
+            }
+            s.depth_valid_until_ns = s.eligibility_until_ns;
+        } else {
+            s.eligibility_until_ns = r
                 .edges
                 .iter()
                 .map(|e| {
-                    self.books[e.market]
-                        .execution_side(e.buy, self.now, &self.config, None, self.model_version)
-                        .ok()
+                    self.books[e.market].depth.as_ref()
+                        .map_or(0, |d| d.receipt_ns + self.config.depth_age_ms * 1_000_000)
                 })
-                .collect();
-            s.depth_observable = valid
-                && views
-                    .as_ref()
-                    .is_some_and(|v| v.iter().all(|v| v.scope == "l2"));
-            s.eligibility_until_ns = views
-                .as_ref()
-                .and_then(|v| {
-                    v.iter()
-                        .map(|v| v.observation.receipt_ns + self.config.depth_age_ms * 1_000_000)
-                        .min()
-                })
-                .unwrap_or(self.now)
+                .min()
+                .unwrap_or(0)
                 .min(s.valid_until_ns);
-            s.depth_valid_until_ns = s.eligibility_until_ns;
+            s.depth_observable = valid
+                && r.edges.iter().all(|e| self.books[e.market].depth(self.now, &self.config).is_ok());
         }
         s.sizes.clear();
         if valid {
