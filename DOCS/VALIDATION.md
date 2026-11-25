@@ -2,6 +2,53 @@
 
 Chronological evidence, 28–30 September 2026. Each section's counts, quotas, paths and source hashes describe that dated run. The initial public tests were paper-only; the later [bounded live tests](#bounded-mainnet-spot-execution-30-september-2026) and [residual cleanup retest](#residual-sizing-and-immediate-real-cleanup-30-september-2026) used real orders. None establishes profitable live arbitrage. Current operating instructions are in the [README](../README.md).
 
+## Paper model 10: no permanent pauses — 25 November 2026
+
+The model-9 epoch `local-timing-2026-11-22` (`run-1795360298968667005`) froze two accounts with `unresolved: unobservable execution`. The 500 ms account froze at 22.8 h on a third leg (book 910 ms old). The 250 ms account froze at 23.4 h on a cleanup sell (783 ms). Model 10 makes three changes, detailed in the README:
+- It holds such orders until their book will be fresh on arrival.
+- It books an order with no arrival evidence as a cancelled IOC.
+- It settles in-flight orders on stop or restart.
+
+All checks ran through the screener image at 1 CPU, one at a time.
+
+- **Release suite:** 65 research tests pass, including four new ones:
+  - a held later leg;
+  - a held cleanup sell;
+  - a book wiped while an order is in flight;
+  - a restart mid-order on a fresh engine clock, both arrived and not arrived.
+
+  Unclean recovery from `status.json` enters the same `remap → settle_interrupted → interrupt` lines in `main.rs`. The restart test covers them after a JSON round trip.
+- **`replay --verify`:** the live model-9 journal, closed segments 00000–00066 (67 h), replays on the model-10 binary with every event and checkpoint identical.
+- **Counterfactuals:** `replay --local-timing --execution-model N`, starting from fresh 10,000 USDC accounts. Counterfactual replays now print `attempt_ended`, `assumed_cancelled` and `execution_unresolved` to stderr. Durations and timing below come from that output. Each cell gives completed / failed and adjusted closed profit in USDC.
+
+| Tape (segments) | Model | 100 ms | 250 ms | 500 ms |
+|---|---:|---|---|---|
+| live 0–66, as recorded | 9 | 47 / 31, +564.38 | 24 / 22, +511.39, **paused 23.4 h** | 7 / 2, +53.47, **paused 22.8 h** |
+| live 0–66 | 10 | 49 / 27, +556.74 | 41 / 33, +513.12 | 28 / 28, +504.05 |
+| live 0–26, control | 9 | 14 / 7, +188.21, **paused 22.8 h** | 40 / 30, +518.76 | 20 / 10, +337.34, **paused 22.8 h** |
+| live 0–26, ages 300 ms | 10 | 0 / 4, −1.06 | 0 / 1, −0.45 | no entry |
+| 11-17 0–94 (22 November table) | 9 | 34 / 17, +16.01 | 28 / 22, +17.45 | 30 / 7, +29.58 |
+| 11-17 0–94 | 10 | 34 / 17, +16.01 | 27 / 20, +27.06 | 30 / 7, +29.39 |
+| 11-07 0–47 | 10 | no order | no order | no order |
+
+**Liveness.** No model-10 row has a pause, and none ends with an attempt open.
+- The longest model-10 attempt took 9.5 s; live model 9 took 8.9 s. Holds emit no event, so attempt duration is their upper bound. The healthcheck's 30-minute limit leaves a wide margin.
+- On the live tape the 250 and 500 ms accounts last finished an attempt at 64.4 and 66.1 h. The 100 ms account, never at risk, last finished at 66.1 h.
+- The control reproduces the freeze on the same tape. Its two paused accounts kept an attempt open for 4.2 h until the prefix ended, and the healthcheck flags both conditions.
+- The stress row tightens freshness to 300 ms. Entries that pass now end in cleanup, and at 500 ms the first-leg gate blocks every entry. Nothing sticks.
+
+**Effect on outcomes.**
+- **100 ms:** where nothing froze, results are unchanged. The 11-17 row is identical, and the live tape differs by two attempts.
+- **250 and 500 ms on 11-17:** small changes. A held leg waits for a fresh frame, whereas model 9 submitted it blind and was rescued by a frame arriving in flight.
+- **Assumed cancellations:** zero in every replay, even with 54 hub connections on the live tape. No order was in flight across a reconnect, and the holds caught every stale arrival. The unit test covers this rule, and live operation will exercise it.
+- **11-07:** under local timing no entry survives the roughly 1 s entry check. The tape has 180 positive episodes in 48 h, and all 15 checks expired. It shows only the absence of a freeze. The model-7 freeze on that tape was a first leg, which model 8 already gates.
+
+**Cause and caveat.**
+- Model 9 did not freeze on the 11-17 tape but did on 11-23. Freezes need a trading burst on quiet books, not local timing alone.
+- On both tapes trading is a rare burst. On the live tape nothing trades before 22.7 h (11-23, about 13:50 UTC). 57 of the 76 attempts at 100 ms fall in 18–24 h, and so does nearly all of each account's roughly +500 USDC. On 11-17 every attempt falls in 78–84 h, except one at 94 h.
+- The live burst is the same window in which both live accounts froze. This is paper accounting and not evidence of profitable arbitrage. Its route concentration (USDC → USDE → HYPE → USDC) is a separate investigation.
+- Replays ran at about 1.7–1.9 minutes per hourly segment.
+
 ## Local paper timing calibration — 22 November 2026
 
 The training journal `spot-live-20260930-1350` yields six comparable prepared-to-terminal forward IOC times of 1,437, 1,576, 1,310, 1,829, 1,830, and 1,388 ms. Four other resolutions were classified separately: a post-only cancel, deliberately noncrossing IOC, discarded-response probe, and recovery unwind. The last included forward order was confirmed before the controlled stop. Two back-to-back cycle transitions gave 967 and 908 ms from previous completion to the next entry estimate. These are proxies for the local entry check and revaluation.

@@ -34,6 +34,9 @@ pub struct Attempt {
     pub tainted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sizing: Option<Sizing>,
+    /// Model 10: an order was booked as an assumed IOC cancel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assumed_cancel: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,6 +71,8 @@ pub struct Model5 {
     pub eligibility: BTreeMap<String, (bool, u64)>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub assumed_remainders: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub assumed_cancellations: u64,
 }
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -182,7 +187,7 @@ impl Account {
                 Some(&self.shadow),
                 model,
             )?;
-            return self.start_plan(r, episode, plan, books, u, cfg, now, out);
+            return self.start_plan(r, episode, plan, books, u, cfg, now, out, model);
         }
         ensure!(
             self.attempt.is_none() && self.paused.is_none(),
@@ -216,6 +221,7 @@ impl Account {
             pending: None,
             tainted: false,
             sizing: None,
+            assumed_cancel: false,
         });
         self.log(
             out,
@@ -302,6 +308,13 @@ impl Account {
                         a.tainted |= f.unseen_remainder;
                         p.fill = Some(f);
                     }
+                    // Model 10: no arrival evidence (reconnect, invalid frame) books a
+                    // cancelled IOC; the attempt cleans up instead of pausing forever.
+                    Err(e) if model >= 10 => {
+                        (a.tainted, a.assumed_cancel) = (true, true);
+                        self.model5.as_mut().unwrap().assumed_cancellations += 1;
+                        self.log(out, "assumed_cancelled", at, json!({"reason":e.to_string(),"order":p.order}));
+                    }
                     Err(e) => {
                         p.unobservable = true;
                         a.tainted = true;
@@ -345,7 +358,7 @@ impl Account {
                     }
                 }
                 self.attempt = Some(a);
-                self.continue_model5(now, books, u, cfg, out)?;
+                self.continue_model5(now, books, u, cfg, out, model)?;
                 continue;
             }
             if a.unwind.is_some() && (!full || p.unobservable) {
@@ -474,6 +487,30 @@ impl Account {
         }
         self.log(out,"attempt_ended",now,json!({"route":a.route,"status":status,"duration_ns":now-a.started_ns,"cash_change_usdc":pnl,"included_in_performance":!a.tainted,"holdings":a.holdings,"balances":self.balances,"paused":self.paused}));
     }
+    /// Model 10: after a stop or restart the next segment's clock never reaches old
+    /// deadlines. Keep an observed fill, else assume the IOC cancelled; then clean up.
+    pub fn settle_interrupted(&mut self, u: &Universe) -> Result<()> {
+        if self.paused.is_some() {
+            return Ok(());
+        }
+        let Some(a) = self.attempt.as_mut().filter(|a| a.sizing.is_some()) else {
+            return Ok(());
+        };
+        if let Some(p) = a.pending.take() {
+            if let Some(f) = p.fill.filter(|_| p.arrived) {
+                quantity::apply_fill(&mut a.holdings, p.order.edge, &f, u)?;
+                if f.qty > Decimal::ZERO {
+                    a.done.push(p.order.edge);
+                }
+            } else {
+                (a.tainted, a.assumed_cancel) = (true, true);
+                self.model5.as_mut().unwrap().assumed_cancellations += 1;
+            }
+        }
+        a.sizing.as_mut().unwrap().cleanup = true;
+        a.started_ns = 0;
+        Ok(())
+    }
     pub fn interrupt(&mut self, why: &str) {
         if let Some(local) = &mut self.local { local.check = None; }
         if self
@@ -503,6 +540,7 @@ impl Account {
             retries: BTreeMap::new(),
             eligibility: BTreeMap::new(),
             assumed_remainders: 0,
+            assumed_cancellations: 0,
         });
         if self.attempt.is_none()
             && self.unobservable == 0
@@ -526,6 +564,7 @@ impl Account {
         cfg: &Config,
         now: u64,
         out: &mut Vec<Value>,
+        model: u32,
     ) -> Result<()> {
         ensure!(
             self.attempt.is_none() && self.paused.is_none(),
@@ -570,9 +609,10 @@ impl Account {
                 forward_complete: false,
                 recovery: false,
             }),
+            assumed_cancel: false,
         });
         self.log(out,"reserved",now,json!({"route":r.id,"amount":plan.estimate.start,"opening":plan.opening,"estimate":plan.estimate,"free_usdc":amount(&self.balances,u.usdc)}));
-        self.continue_model5(now, books, u, cfg, out)
+        self.continue_model5(now, books, u, cfg, out, model)
     }
 
     /// Runs only on admitted events/deadlines. Known inventory waits for liquidity;
@@ -584,6 +624,7 @@ impl Account {
         u: &Universe,
         cfg: &Config,
         out: &mut Vec<Value>,
+        model: u32,
     ) -> Result<()> {
         if self.model5.is_none() {
             self.upgrade(5, None, u.usdc);
@@ -626,6 +667,7 @@ impl Account {
                         forward_complete: false,
                         recovery: true,
                     }),
+                    assumed_cancel: false,
                 });
                 self.log(
                     out,
@@ -662,7 +704,7 @@ impl Account {
             .as_ref()
             .is_some_and(|a| a.pending.is_none() && a.sizing.is_some())
         {
-            self.continue_model5(now, books, u, cfg, out)?;
+            self.continue_model5(now, books, u, cfg, out, model)?;
         }
         Ok(())
     }
@@ -674,7 +716,12 @@ impl Account {
         u: &Universe,
         cfg: &Config,
         out: &mut Vec<Value>,
+        model: u32,
     ) -> Result<()> {
+        // Model 10: hold any order whose book expires before arrival (model 8 gated first
+        // legs only); its fill would be unknowable. The refreshing frame re-checks it.
+        let arrival = now + self.latency_ms * 1_000_000;
+        let blind = |b: &Book| model >= 10 && !b.fresh_through(arrival, cfg);
         let a = self.attempt.as_ref().unwrap();
         let s = a.sizing.as_ref().unwrap();
         if !s.cleanup && a.next < s.orders.len() {
@@ -688,6 +735,8 @@ impl Account {
                 cfg,
                 now,
             ) {
+                // Bounded: past the age limit itself repricing fails and cleanup starts.
+                Ok(order) if blind(&books[order.edge.market]) => return Ok(()),
                 Ok(order) => {
                     self.submit(order, cfg, now, out);
                     return Ok(());
@@ -741,7 +790,7 @@ impl Account {
                 .retries
                 .entry(token)
                 .or_default();
-            let Ok((scope, liquidity)) = view else {
+            let (Ok((scope, liquidity)), false) = (view, blind(&books[e.market])) else {
                 retry.eligible = false;
                 continue;
             };
@@ -800,7 +849,7 @@ impl Account {
         m.cash_change += cash;
         // Model 6: an attempt that assumed an unseen IOC remainder was cancelled keeps
         // its balances but leaves the performance statistics.
-        m.assumed_remainders += a.tainted as u64;
+        m.assumed_remainders += (a.tainted && !a.assumed_cancel) as u64;
         if s.recovery {
             m.recovery_proceeds += cash;
         } else if !a.tainted {

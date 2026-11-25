@@ -287,6 +287,7 @@ impl Engine {
                                     | "arrived"
                                     | "confirmed"
                                     | "unobservable"
+                                    | "assumed_cancelled"
                                     | "execution_unresolved"
                                     | "order_rejected"
                                     | "attempt_ended"
@@ -393,6 +394,9 @@ impl Engine {
                 affected = (0..self.routes.len()).collect();
                 if matches!(input.event, InputKind::Stop { .. }) {
                     for a in &mut self.accounts {
+                        if self.model_version >= 10 {
+                            a.settle_interrupted(&self.universe)?;
+                        }
                         a.interrupt(reason);
                     }
                 }
@@ -486,6 +490,7 @@ impl Engine {
                         &self.universe,
                         &self.config,
                         &mut events,
+                        self.model_version,
                     )?;
                 }
                 // Health/price failures close eligibility even during cleanup.
@@ -616,6 +621,7 @@ impl Engine {
                         &self.config,
                         self.now,
                         &mut events,
+                        self.model_version,
                     )?;
                 } else if let Some(c) = checked {
                     events.push(json!({"type":"entry_check_expired","at_ns":self.now,"scenario_each_way_ms":a.latency_ms,"route":c.route}));
@@ -742,7 +748,7 @@ impl Engine {
                 }
                 if matches!(
                     event["type"].as_str(),
-                    Some("arrived" | "confirmed" | "unobservable")
+                    Some("arrived" | "confirmed" | "unobservable" | "assumed_cancelled")
                 ) {
                     event["dispatch_ns"] = input.process_ns.into();
                     event["scheduled_ns"] = event["at_ns"].clone();

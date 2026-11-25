@@ -2721,3 +2721,161 @@ fn model8_skips_entries_whose_first_book_expires_before_arrival() {
         assert!(ev.iter().any(|v| v["type"] == "submitted"));
     }
 }
+
+// Model 10: no unknowable fill may freeze an account. Each test shows the old freeze where
+// there was one, and ends on liveness: the attempt is over and trading can resume.
+fn l2(m: usize, bid: &str, ask: &str, t: u64) -> InputKind {
+    InputKind::Frame {
+        text: raw(m, bid, ask, "1000", t),
+    }
+}
+/// A/B (leg 2), A/USDC (leg 1), then B/USDC (leg 3) at the given receipt times.
+fn books(e: &mut Engine, at: [u64; 3], t: u64) -> Vec<Value> {
+    let quotes = [(1, "2.02", "2.021"), (0, "9.99", "10"), (2, "5", "5.001")];
+    quotes
+        .into_iter()
+        .zip(at)
+        .flat_map(|((m, b, a), at)| step(e, at, l2(m, b, a, t)))
+        .collect()
+}
+fn entered(cfg: Config, model: u32, leg2_at: u64) -> Engine {
+    let mut e = Engine::new(cfg.clone(), universe(&cfg), None).unwrap();
+    e.model_version = model;
+    for a in &mut e.accounts {
+        a.upgrade(5, None, 0);
+    }
+    step(&mut e, 0, InputKind::Open);
+    let ev = books(&mut e, [leg2_at, 700_000_000, 700_000_001], 1);
+    assert!(ev.iter().any(|v| v["type"] == "submitted"));
+    e
+}
+fn settle(e: &mut Engine) -> Vec<Value> {
+    let mut ev = Vec::new();
+    while let Some(d) = e.deadline() {
+        ev.extend(step(e, d, InputKind::Clock));
+    }
+    ev
+}
+
+#[test]
+fn model10_holds_a_later_leg_until_its_book_is_fresh_on_arrival() {
+    // 2026-11-23: the 500 ms account sent leg 3 on a 910 ms old book and froze for good.
+    let cfg = Config {
+        quote_age_ms: 1000,
+        depth_age_ms: 1000,
+        ..config()
+    };
+    for (model, refresh) in [(9, true), (10, true), (10, false)] {
+        let mut e = entered(cfg.clone(), model, 300_000_000); // leg-2 book, then quiet
+        step(&mut e, 950_000_001, InputKind::Clock); // leg 1 fills
+        // Confirmed at 1.2 s: the leg-2 book is 900 ms old, 1150 ms on arrival.
+        let ev = step(&mut e, 1_200_000_001, InputKind::Clock);
+        assert_eq!(ev.iter().any(|v| v["type"] == "submitted"), model == 9);
+        assert!(!ev.iter().any(|v| v["type"] == "cleanup_started"));
+        if model == 10 {
+            // The refreshing frame submits the held leg; without one, the hold ends when
+            // the book passes the age limit itself and cleanup sells A.
+            let (ev, next) = if refresh {
+                (step(&mut e, 1_300_000_000, l2(1, "2.02", "2.021", 2)), "submitted")
+            } else {
+                (step(&mut e, 1_300_000_001, InputKind::Clock), "cleanup_started")
+            };
+            assert!(ev.iter().any(|v| v["type"] == next));
+            if refresh {
+                step(&mut e, 1_700_000_000, l2(2, "5", "5.001", 2));
+            }
+        }
+        settle(&mut e);
+        let a = &e.accounts[0];
+        if model == 9 {
+            assert!(a.paused.as_ref().unwrap().starts_with("unresolved"));
+            continue;
+        }
+        assert!(a.attempt.is_none() && a.paused.is_none());
+        assert_eq!((a.completed, a.failed), if refresh { (1, 0) } else { (0, 1) });
+    }
+}
+
+#[test]
+fn model10_holds_cleanup_until_its_book_is_fresh_on_arrival() {
+    // 2026-11-23: the 250 ms account sent a cleanup sell on a 783 ms old book and froze.
+    for model in [9, 10] {
+        let mut e = cleanup_engine("0.05880303");
+        e.model_version = model;
+        e.config.quote_age_ms = 600;
+        e.config.depth_age_ms = 600;
+        let quote = |size: &str, t: u64| InputKind::Frame {
+            text: bbo(0, "86", size, "86.1", "1", t),
+        };
+        step(&mut e, 1, quote("0.02", 1));
+        step(&mut e, 100_000_000, quote("0.05", 2));
+        step(&mut e, 250_000_001, InputKind::Clock); // 0.02 fills
+        // Confirmed at 500 ms: the book is 400 ms old, 650 ms on the next arrival.
+        let ev = step(&mut e, 500_000_001, InputKind::Clock);
+        assert_eq!(ev.iter().any(|v| v["type"] == "submitted"), model == 9);
+        if model == 10 {
+            let ev = step(&mut e, 800_000_000, quote("0.05", 3));
+            assert!(ev.iter().any(|v| v["type"] == "submitted"));
+        }
+        settle(&mut e);
+        let a = &e.accounts[0];
+        if model == 9 {
+            assert!(a.paused.as_ref().unwrap().starts_with("unresolved"));
+            continue;
+        }
+        assert!(a.attempt.is_none() && a.paused.is_none());
+        assert_eq!(a.balances[&1], dec("0.00880303").unwrap());
+    }
+}
+
+#[test]
+fn model10_assumes_cancel_when_the_book_is_wiped_before_arrival() {
+    let mut e = entered(config(), 10, 1);
+    let p = e.accounts[0].attempt.as_ref().unwrap().pending.clone().unwrap();
+    let close = InputKind::Close {
+        reason: "test disconnect".into(),
+    };
+    step(&mut e, p.arrival_ns - 1, close);
+    let ev = step(&mut e, p.arrival_ns, InputKind::Clock);
+    assert!(ev.iter().any(|v| v["type"] == "assumed_cancelled"));
+    step(&mut e, p.confirmation_ns, InputKind::Clock);
+    let a = &e.accounts[0];
+    assert!(a.attempt.is_none() && a.paused.is_none());
+    assert_eq!((a.balances[&0], a.failed), (Decimal::from(10000), 0));
+    assert_eq!(a.model5.as_ref().unwrap().assumed_cancellations, 1);
+    step(&mut e, 2_000_000_000, InputKind::Open);
+    let ev = books(&mut e, [2_000_000_001, 2_000_000_002, 2_000_000_003], 2);
+    assert!(ev.iter().any(|v| v["type"] == "reserved"));
+}
+
+#[test]
+fn model10_restart_settles_in_flight_orders_on_the_new_clock() {
+    // Models 5 and 7 froze every account with an order in flight: "restart recording gap".
+    for arrived in [false, true] {
+        let mut e = entered(config(), 10, 1);
+        if arrived {
+            let d = e.deadline().unwrap();
+            step(&mut e, d, InputKind::Clock);
+        }
+        // Restore as `main` does, from a JSON snapshot such as `status.json`.
+        let u = e.universe.clone();
+        let mut a: bellman_arb::paper::Account =
+            serde_json::from_value(serde_json::to_value(&e.accounts[0]).unwrap()).unwrap();
+        a.remap(&u, &u).unwrap();
+        a.settle_interrupted(&u).unwrap();
+        a.interrupt("restart recording gap");
+        a.upgrade(11, None, 0);
+        assert!(a.paused.is_none() && a.deadline().is_none());
+        let cancelled = a.model5.as_ref().unwrap().assumed_cancellations;
+        assert_eq!(cancelled, u64::from(!arrived));
+        // The new segment's clock starts again at zero.
+        let mut e = Engine::new(config(), u, Some(vec![a])).unwrap();
+        e.model_version = 10;
+        step(&mut e, 0, InputKind::Open);
+        let mut ev = books(&mut e, [1, 2, 3], 1);
+        ev.extend(settle(&mut e));
+        let a = &e.accounts[0];
+        assert!(ev.iter().any(|v| v["type"] == "reserved"), "trading resumes");
+        assert!(a.attempt.is_none() && a.paused.is_none() && a.completed == 1);
+    }
+}

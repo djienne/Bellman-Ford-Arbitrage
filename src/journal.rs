@@ -527,8 +527,8 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
     let alternative = options.is_counterfactual();
     let model = options.execution_model;
     ensure!(
-        model.is_none_or(|m| matches!(m, 3..=9)),
-        "execution model must be 3 through 9"
+        model.is_none_or(|m| matches!(m, 3..=10)),
+        "execution model must be 3 through 10"
     );
     ensure!(
         !options.verify || !alternative,
@@ -536,15 +536,15 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
     );
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=10), "unsupported recording format");
+    ensure!(matches!(m.format, 1..=11), "unsupported recording format");
     let mut cfg = m.config;
     if let Some(t) = options.local_timing {
-        ensure!(model.is_none_or(|v| v == 9), "local timing requires model 9");
+        ensure!(model.is_none_or(|v| v >= 9), "local timing requires model 9 or later");
         cfg.local_timing = Some(t);
     } else if model.is_some_and(|v| v < 9) {
         cfg.local_timing = None;
     }
-    let counterfactual_model = model.unwrap_or_else(|| if cfg.local_timing.is_some() { 9 } else { model_of(m.format).max(4) });
+    let counterfactual_model = model.unwrap_or_else(|| model_of(m.format).max(if cfg.local_timing.is_some() { 9 } else { 4 }));
     ensure!(counterfactual_model != 9 || cfg.local_timing.is_some(), "model 9 requires local timing samples");
     if let Some(ms) = options.quote_age_ms {
         cfg.quote_age_ms = ms;
@@ -627,6 +627,7 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
                     };
                     let mut events = engine.step(&tick)?;
                     engine.complete_step(&tick, now, &mut events)?;
+                    trace(&events);
                     available = now;
                 }
                 rec.input.sequence = engine.last_sequence + 1;
@@ -644,6 +645,9 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
                 engine.step(&rec.input)?
             };
             engine.complete_step(&rec.input, rec.completed_ns, &mut events)?;
+            if alternative {
+                trace(&events);
+            }
             available = rec.completed_ns;
             if options.verify {
                 if let Some(c) = rec
@@ -676,6 +680,15 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
         }
     }
     Ok(engine)
+}
+
+/// Counterfactual replays print account outcomes to stderr; the report holds only end state.
+fn trace(events: &[Value]) {
+    for v in events.iter().filter(|v| {
+        matches!(v["type"].as_str(), Some("attempt_ended" | "assumed_cancelled" | "execution_unresolved"))
+    }) {
+        eprintln!("{v}");
+    }
 }
 
 /// Ordered segments of one run: `events-NNNNN.jsonl` or its compressed
@@ -774,7 +787,7 @@ fn last_record(path: &Path) -> Result<Record> {
 pub fn recover(dir: &Path) -> Result<(Universe, Vec<Account>)> {
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=10), "unsupported recovery format");
+    ensure!(matches!(m.format, 1..=11), "unsupported recovery format");
     if m.format >= 3 && dir.join("final.json").exists() {
         let report: Value =
             serde_json::from_reader(BufReader::new(File::open(dir.join("final.json"))?))?;
@@ -788,7 +801,7 @@ pub fn recover(dir: &Path) -> Result<(Universe, Vec<Account>)> {
     // earlier record was synced. Replaying a weeks-long run takes hours and needs every
     // archived frame; the hub publishes before fsync, so an unclean hub stop loses some.
     // Ceiling: activity after that summary (<= ~60 s) is not applied; in-flight attempts
-    // are paused by `interrupt("restart recording gap")` in main. Replay stays the
+    // are settled (model 10) or paused (older) in main. Replay stays the
     // fallback for runs that ended before their first summary.
     if let Ok(file) = File::open(dir.join("status.json")) {
         let status: Value = serde_json::from_reader(BufReader::new(file))?;

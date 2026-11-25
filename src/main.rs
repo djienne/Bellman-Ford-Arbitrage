@@ -81,7 +81,7 @@ async fn execute(args: &[String]) -> Result<()> {
             .transpose()?;
         anyhow::ensure!(
             !args.iter().any(|a| a == "--execution-model") || execution_model.is_some(),
-            "execution model requires 3 through 9"
+            "execution model requires 3 through 10"
         );
         anyhow::ensure!(
             !args.iter().any(|a| a == "--new-paper-epoch"),
@@ -253,6 +253,7 @@ async fn execute(args: &[String]) -> Result<()> {
         }
         for a in &mut saved {
             a.remap(&old, &u)?;
+            a.settle_interrupted(&u)?; // Model 10 (below): never pause on the restart gap.
             a.interrupt("restart recording gap");
             a.upgrade(
                 prior_manifest.as_ref().unwrap().format,
@@ -264,7 +265,7 @@ async fn execute(args: &[String]) -> Result<()> {
     }
     let created = hyperliquid::utc_ns();
     let mut engine = Engine::new(cfg.clone(), u.clone(), accounts)?;
-    engine.model_version = if cfg.local_timing.is_some() { 9 } else { 8 };
+    engine.model_version = 10;
     for a in &mut engine.accounts {
         a.upgrade(5, None, u.usdc);
     }
