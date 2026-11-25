@@ -40,14 +40,27 @@ All checks ran through the screener image at 1 CPU, one at a time.
 **Effect on outcomes.**
 - **100 ms:** where nothing froze, results are unchanged. The 11-17 row is identical, and the live tape differs by two attempts.
 - **250 and 500 ms on 11-17:** small changes. A held leg waits for a fresh frame, whereas model 9 submitted it blind and was rescued by a frame arriving in flight.
-- **Assumed cancellations:** zero in every replay, even with 54 hub connections on the live tape. No order was in flight across a reconnect, and the holds caught every stale arrival. The unit test covers this rule, and live operation will exercise it.
-- **11-07:** under local timing no entry survives the roughly 1 s entry check. The tape has 180 positive episodes in 48 h, and all 15 checks expired. It shows only the absence of a freeze. The model-7 freeze on that tape was a first leg, which model 8 already gates.
+- **Assumed cancellations:** zero in every replay, even with 54 hub connections on the live tape. No order was in flight across a reconnect, and the holds caught every stale arrival.
+- **Evidence per rule:** the hold is validated on real data. Assumed cancels and stop/restart settling never fired in a replay, since a single run contains no restart. They rest on the unit tests and the restart smoke below, and live operation will exercise them.
+- **Waiting is not a pause:** a cleanup can still wait without limit for a fresh book or liquidity. It resumes on the next frame. Only the healthcheck shows it, after 30 minutes.
+- **11-07:** under local timing no entry survives the roughly 1 s entry check. The tape has 180 positive episodes in 48 h, and none of the 15 checks became an order. It shows only the absence of a freeze. The model-7 freeze on that tape was a first leg, which model 8 already gates.
 
 **Cause and caveat.**
 - Model 9 did not freeze on the 11-17 tape but did on 11-23. Freezes need a trading burst on quiet books, not local timing alone.
 - On both tapes trading is a rare burst. On the live tape nothing trades before 22.7 h (11-23, about 13:50 UTC). 57 of the 76 attempts at 100 ms fall in 18–24 h, and so does nearly all of each account's roughly +500 USDC. On 11-17 every attempt falls in 78–84 h, except one at 94 h.
 - The live burst is the same window in which both live accounts froze. This is paper accounting and not evidence of profitable arbitrage. Its route concentration (USDC → USDE → HYPE → USDC) is a separate investigation.
 - Replays ran at about 1.7–1.9 minutes per hourly segment.
+
+**Restart smoke and deployment.** The smoke ran in `runs/m10-smoke`, shortened from the planned hour because the tapes trade only in rare bursts.
+- **Format-11 run:** 600 s with a forced reconnect at 300 s. It had 2 connections and 0 invalid frames, wrote `recording_complete`, and its `replay --verify` exits 0.
+- **Clean restart:** a restart in the same directory restored all three accounts with identical balances and no pause.
+- **Unclean stop:** a run killed after its first minute summary resumed from `status.json` and ended clean, with no pause.
+
+Deployment followed the smoke:
+- The old screener was stopped cleanly (`recording_complete = true`). Its accounts stay on disk.
+- Epoch `model10-2026-11-25` (predecessor `run-1795360298968667005`) started at 10,000 USDC per account.
+- Its image has the same `SOURCE_SHA256` as the validated replay image. The pre-deploy image is kept as `bellman-hyperliquid:m9`, but it cannot read format 11.
+- The healthcheck reported healthy on its first check after the first minute summary.
 
 ## Local paper timing calibration — 22 November 2026
 
