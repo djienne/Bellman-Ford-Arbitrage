@@ -27,7 +27,7 @@ Model 10 stopped accounts pausing, but the process could still stop for good. An
 | Retry smoke: `channel_capacity = 2`, continuous | Every run overflowed and was retried after 60, 120, 240 and 480 s. `blocked.json` showed `retrying`, and each run had a `status.json` and resumed from it. The process stayed alive with 4 threads throughout. A normal start then recovered and removed `blocked.json`; accounts were unpaused. |
 | Storage marker present | `blocked.json` showed `state: blocked` with no retry; the process waits for an operator. |
 | Hub outage: network detached 6.5 min | `status.json` stayed ≤ 42 s old, and the watchdog did not fire. The bot reconnected 83 s after the network returned. |
-| `replay --verify` of the live model-10 run `run-1795638379353929694` (64 segments, 64 h, all 79 completed attempts) on the new image | Pending: running at commit time. |
+| `replay --verify` of the live model-10 run `run-1795638379353929694` (64 segments, 64 h, all 79 completed attempts) on the new image | Exits 0: every event identical through the last record before the 2026-11-28 I/O stop. 15.8 M frames, 0 invalid, 25 connections. Final accounts match the run's last summary: 23/5, 24/8, 32/20 completed/failed. 101 min at 1 CPU. |
 
 **Limits.**
 - A delisting mid-run idles the affected account until the next restart.
