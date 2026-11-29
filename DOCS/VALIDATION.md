@@ -2,6 +2,39 @@
 
 Chronological evidence, 28–30 September 2026. Each section's counts, quotas, paths and source hashes describe that dated run. The initial public tests were paper-only; the later [bounded live tests](#bounded-mainnet-spot-execution-30-september-2026) and [residual cleanup retest](#residual-sizing-and-immediate-real-cleanup-30-september-2026) used real orders. None establishes profitable live arbitrage. Current operating instructions are in the [README](../README.md).
 
+## Self-recovery — 27 November 2026
+
+Model 10 stopped accounts pausing, but the process could still stop for good. Any error, transient or not, wrote `runs/blocked.json` and left a live process waiting for an operator. Docker never restarted it, because the process was still running.
+
+**What happened on 2026-11-10.** At 23:19 the run `run-1794334731910929226` failed with "recording overflow … sending on a full channel", and a human restarted the bot about 3 h later.
+- The writer thread compressed each closed hourly segment inline while nothing drained the 4096-slot record channel. At about 90 records/s that buffer lasts about 49 s.
+- Measured zstd encode times per segment (`.zst` creation to last write) had a median of 4.8 s. The maximum was 45 s on `run-1794959842940811757` and 39 s on the failed run, with the verify decode on top. The code comment had assumed 0.4 s.
+
+**Changes.** Engine, format 11 and model 10 are unchanged.
+- **Compression:** it runs on a background thread, with its duration logged. `final.json` is written before the join.
+- **Retry:** a continuous run that fails retries itself after 1, 2, 4 … 30 minutes. Only the `RECORDING_LIMIT_REACHED` storage marker still blocks.
+- **First summary:** the first loop iteration writes `status.json`, so recovery never needs an archive replay of a short run.
+- **Delistings:** at restart, a held token that vanished, changed precision, or has no subscribed USDC market is written off (`model5.written_off`), and the attempt using it ends.
+- **Hub silence:** hub pongs no longer reset the 30-second socket-silence watchdog, so silent market data reconnects.
+- **Hang watchdog:** if the 50 ms main loop makes no iteration for 5 minutes, the process exits.
+
+**Checks.** All ran at 1 CPU on a separate hub consumer, so the live bot kept running.
+
+| Check | Result |
+|---|---|
+| Release suite | 66 research tests pass. The remap test now expects write-offs. A new delisting test drops the attempt, writes off B dust, writes off a token with no USDC market, then `residual_cleanup` sells A before a new `reserved`. The `live` feature builds clean. |
+| Rotation smoke: 60 s segments, 600 s, reconnect at 300 s | 9 segments compressed in the background in 0.1–0.2 s each. 2 connections, 0 invalid frames, clean `final.json`. `replay --verify` exits 0. |
+| Retry smoke: `channel_capacity = 2`, continuous | Every run overflowed and was retried after 60, 120, 240 and 480 s. `blocked.json` showed `retrying`, and each run had a `status.json` and resumed from it. The process stayed alive with 4 threads throughout. A normal start then recovered and removed `blocked.json`; accounts were unpaused. |
+| Storage marker present | `blocked.json` showed `state: blocked` with no retry; the process waits for an operator. |
+| Hub outage: network detached 6.5 min | `status.json` stayed ≤ 42 s old, and the watchdog did not fire. The bot reconnected 83 s after the network returned. |
+| `replay --verify` of the live model-10 run `run-1795638379353929694` (64 segments, 64 h, all 79 completed attempts) on the new image | Pending: running at commit time. |
+
+**Limits.**
+- A delisting mid-run idles the affected account until the next restart.
+- A hub with a dead upstream shows up only as climbing `connections` in the minute log; the healthcheck does not flag it.
+- Startup hangs are not watched, because discovery retries by design.
+- The 50 GiB recording cap still stops the bot on purpose, around late January 2027.
+
 ## Paper model 10: no permanent pauses — 25 November 2026
 
 The model-9 epoch `local-timing-2026-11-22` (`run-1795360298968667005`) froze two accounts with `unresolved: unobservable execution`. The 500 ms account froze at 22.8 h on a third leg (book 910 ms old). The 250 ms account froze at 23.4 h on a cleanup sell (783 ms). Model 10 makes three changes, detailed in the README:

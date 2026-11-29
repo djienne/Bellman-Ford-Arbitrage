@@ -132,9 +132,10 @@ pub async fn follow_extra(
                     tokio::select! {
                         msg=read.next()=>{
                             // Receipt is stamped immediately after the application receives the frame.
-                            let received=clock.ns();let utc=utc_ns();last=Instant::now();
+                            let received=clock.ns();let utc=utc_ns();
                             match msg {
-                                Some(Ok(Message::Text(text)))=>{tx.try_send(Wire{generation,receipt_ns:received,utc_ns:utc,event:InputKind::Frame{text}}).context("ingestion overflow: incomplete segment")?;},
+                                // Hub pongs prove only the hub is up; silent market data reconnects.
+                                Some(Ok(Message::Text(text)))=>{if text.len()>=64||!text.contains("\"pong\""){last=Instant::now();}tx.try_send(Wire{generation,receipt_ns:received,utc_ns:utc,event:InputKind::Frame{text}}).context("ingestion overflow: incomplete segment")?;},
                                 Some(Ok(Message::Ping(p)))=>{match timeout(Duration::from_secs(5),write.send(Message::Pong(p))).await{Ok(Ok(()))=>{},other=>break Err(anyhow::anyhow!("pong write failed: {other:?}"))}},
                                 Some(Ok(Message::Close(_)))|None=>break Err(anyhow::anyhow!("server closed stream")),
                                 Some(Err(e))=>break Err(e.into()),_=>{}

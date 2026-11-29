@@ -73,6 +73,9 @@ pub struct Model5 {
     pub assumed_remainders: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub assumed_cancellations: u64,
+    /// Quantities dropped at restart because their token became unusable (delisting).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub written_off: BTreeMap<String, Decimal>,
 }
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -541,6 +544,7 @@ impl Account {
             eligibility: BTreeMap::new(),
             assumed_remainders: 0,
             assumed_cancellations: 0,
+            written_off: BTreeMap::new(),
         });
         if self.attempt.is_none()
             && self.unobservable == 0
@@ -981,8 +985,9 @@ impl Account {
                 .ok_or_else(|| anyhow::anyhow!("missing order market"))?;
             Ok(())
         };
-        self.balances = balances(&self.balances)?;
-        if let Some(a) = &mut self.attempt {
+        // Delisting: an attempt touching an unusable token or market ends here, its
+        // holdings rejoin the balances, and unusable balances are written off below.
+        let remap_attempt = |a: &mut Attempt| -> Result<()> {
             a.holdings = balances(&a.holdings)?;
             if let Some(s) = &mut a.sizing {
                 s.opening = balances(&s.opening)?;
@@ -1010,14 +1015,28 @@ impl Account {
                     f.fee_token = check_token(f.fee_token)?;
                 }
             }
+            Ok(())
+        };
+        if let Some(mut a) = self.attempt.clone() {
+            match remap_attempt(&mut a) {
+                Ok(()) => self.attempt = Some(a),
+                Err(e) => self.drop_attempt(&format!("{e:#}")),
+            }
         }
-        self.shadow.remap(&markets)?;
+        let mut kept = Balances::new();
+        for (t, q) in std::mem::take(&mut self.balances) {
+            match check_token(t) {
+                Ok(j) => drop(kept.insert(j, q)),
+                Err(_) if q != Decimal::ZERO => self.write_off(old.tokens[&t].name.clone(), q),
+                Err(_) => {}
+            }
+        }
+        self.balances = kept;
+        self.shadow.remap(&markets);
         if let Some(m) = &mut self.model5 {
-            m.retries = m
-                .retries
-                .iter()
-                .map(|(&t, r)| Ok((check_token(t)?, r.clone())))
-                .collect::<Result<_>>()?;
+            m.retries = (m.retries.iter())
+                .filter_map(|(&t, r)| Some((check_token(t).ok()?, r.clone())))
+                .collect();
             m.eligibility.clear();
         }
         self.tried.clear(); // Eligibility episodes belong to the previous observation segment.
@@ -1027,5 +1046,37 @@ impl Account {
             self.paused = Some("unresolved: historical unobservable execution".into());
         }
         Ok(())
+    }
+
+    /// At restart, a token no subscribed USDC market can sell is written off; otherwise it
+    /// blocks entries (`residual_mark_unavailable`) or a cleanup that can never sell.
+    pub fn write_off_unsellable(&mut self, sellable: &dyn Fn(u32) -> bool, u: &Universe) {
+        let stuck = |b: &Balances| -> Vec<u32> {
+            b.iter().filter(|(&t, q)| t != u.usdc && !q.is_zero() && !sellable(t)).map(|(&t, _)| t).collect()
+        };
+        if self.attempt.as_ref().is_some_and(|a| !stuck(&a.holdings).is_empty()) {
+            self.drop_attempt("holds an unsellable token");
+        }
+        for t in stuck(&self.balances) {
+            let q = self.balances.remove(&t).unwrap();
+            self.write_off(u.tokens[&t].name.clone(), q);
+        }
+    }
+    /// Ends an attempt at restart without trading; its holdings rejoin the balances.
+    fn drop_attempt(&mut self, why: &str) {
+        let Some(a) = self.attempt.take() else { return };
+        eprintln!("restart ended attempt on {}: {why}", a.route);
+        for (t, q) in a.holdings {
+            add(&mut self.balances, t, q);
+        }
+        if let Some(m) = &mut self.model5 {
+            m.retries.clear();
+        }
+    }
+    fn write_off(&mut self, token: String, qty: Decimal) {
+        eprintln!("written off at restart: {qty} {token}");
+        if let Some(m) = &mut self.model5 {
+            *m.written_off.entry(token).or_default() += qty;
+        }
     }
 }

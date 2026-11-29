@@ -20,8 +20,8 @@ services:
       - ./runs:/app/runs
       - ./config.toml:/app/config.toml:ro
     mem_limit: 512m
-    # Observational only; a restart is what interrupts in-flight orders. Unhealthy when
-    # the minute summary stalls, an account pauses, or an attempt runs over 30 min.
+    # Observational only; the process retries failures and exits on a stalled loop itself.
+    # Unhealthy when the minute summary stalls, an account pauses, or an attempt runs over 30 min.
     healthcheck:
       test:
         - CMD-SHELL

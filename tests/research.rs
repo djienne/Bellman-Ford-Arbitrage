@@ -427,12 +427,19 @@ fn metadata_remap_preserves_pending_orders_and_depletion() {
             level
         )
     );
+    // Delisting: an attempt touching a vanished or re-scaled token ends, its holdings
+    // rejoin the balances, and nothing pauses.
     let mut missing = new.clone();
     missing.tokens.remove(&1);
-    assert!(e.accounts[0].clone().remap(&old, &missing).is_err());
     let mut changed = new;
     changed.tokens.get_mut(&1).unwrap().sz_decimals = 4;
-    assert!(e.accounts[0].clone().remap(&old, &changed).is_err());
+    let reserved = before.attempt.as_ref().unwrap().holdings[&0];
+    for broken in [missing, changed] {
+        let mut a = e.accounts[0].clone();
+        a.remap(&old, &broken).unwrap();
+        assert!(a.attempt.is_none() && a.paused.is_none());
+        assert_eq!(a.balances[&0], before.balances[&0] + reserved);
+    }
     let empty = bellman_arb::paper::Account::new(250, &e.config, old.usdc);
     let mut fewer = old.clone();
     fewer.markets.pop();
@@ -2878,4 +2885,38 @@ fn model10_restart_settles_in_flight_orders_on_the_new_clock() {
         assert!(ev.iter().any(|v| v["type"] == "reserved"), "trading resumes");
         assert!(a.attempt.is_none() && a.paused.is_none() && a.completed == 1);
     }
+}
+
+#[test]
+fn delisted_tokens_are_written_off_at_restart_and_trading_resumes() {
+    // Before, any held or referenced token missing from new metadata blocked every restart.
+    let mut e = entered(config(), 10, 1);
+    for _ in 0..2 {
+        let d = e.deadline().unwrap();
+        step(&mut e, d, InputKind::Clock); // leg 1 arrives and confirms: the attempt holds A
+    }
+    let old = e.universe.clone();
+    let mut a = e.accounts[0].clone();
+    assert!(a.attempt.as_ref().unwrap().holdings[&1] > Decimal::ZERO);
+    a.balances.insert(2, dec("0.001").unwrap()); // dust of B
+    let mut delisted = old.clone(); // B and both of its markets vanish
+    delisted.tokens.remove(&2);
+    delisted.markets.truncate(1);
+    a.remap(&old, &delisted).unwrap();
+    assert!(a.attempt.is_none() && a.paused.is_none() && !a.balances.contains_key(&2));
+    let off = &a.model5.as_ref().unwrap().written_off;
+    assert_eq!(off[&old.tokens[&2].name], dec("0.001").unwrap());
+    // A token left without a subscribed USDC market is written off the same way.
+    let mut unsellable = a.clone();
+    unsellable.write_off_unsellable(&|t| t != 1, &old);
+    assert!(!unsellable.balances.contains_key(&1));
+    // A sellable remainder is sold by the inherited cleanup, then trading resumes.
+    let mut e = Engine::new(config(), old, Some(vec![a])).unwrap();
+    e.model_version = 10;
+    step(&mut e, 0, InputKind::Open);
+    let mut ev = books(&mut e, [1, 2, 3], 1);
+    ev.extend(settle(&mut e));
+    let at = |k: &str| ev.iter().position(|v| v["type"] == k).unwrap();
+    assert!(at("residual_cleanup") < at("reserved"), "A is sold, then trading resumes");
+    assert!(e.accounts[0].attempt.is_none() && e.accounts[0].paused.is_none());
 }

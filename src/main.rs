@@ -9,9 +9,15 @@ use serde_json::json;
 use std::{
     io::BufReader,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+
+/// Main-loop iterations, watched by the hang watchdog while a run loop is armed.
+static LOOPS: AtomicU64 = AtomicU64::new(0);
+static ARMED: AtomicBool = AtomicBool::new(false);
 
 fn option(args: &[String], key: &str) -> Option<String> {
     args.windows(2).find(|x| x[0] == key).map(|x| x[1].clone())
@@ -33,22 +39,53 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let continuous = args.first().map(String::as_str).unwrap_or("run") == "run"
         && option(&args, "--duration").is_none();
-    match execute(&args).await {
-        Err(error) if continuous => {
-            let reason = format!("{error:#}");
-            eprintln!("BLOCKED: {reason}. Preserve recordings, resolve the cause, then restart this service.");
-            let root = PathBuf::from(option(&args, "--runs").unwrap_or_else(|| "runs".into()));
-            let _ = std::fs::create_dir_all(&root);
-            if let Err(e) = journal::write_json(
-                &root.join("blocked.json"),
-                &json!({"state":"blocked","reason":reason,"utc_ns":hyperliquid::utc_ns()}),
-            ) {
-                eprintln!("Cannot persist blocked status: {e:#}");
+    let root = PathBuf::from(option(&args, "--runs").unwrap_or_else(|| "runs".into()));
+    // Hang watchdog. The run loop ticks every 50 ms, so five minutes without an iteration
+    // is a hang: exit and let Docker restart from status.json. Iterations, not clocks, so
+    // a host sleep cannot trigger it. Startup is not covered (discovery retries forever).
+    std::thread::spawn(|| {
+        let (mut seen, mut idle) = (0, 0);
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+            let n = LOOPS.load(Relaxed);
+            idle = if ARMED.load(Relaxed) && n == seen { idle + 1 } else { 0 };
+            seen = n;
+            if idle >= 5 {
+                eprintln!("main loop stalled for 5 minutes; exiting for a restart");
+                std::process::exit(1);
             }
-            shutdown().await;
-            Ok(())
         }
-        result => result,
+    });
+    // Failures retry with backoff; only the storage limit blocks until an operator acts.
+    let mut backoff = 60;
+    loop {
+        let started = Instant::now();
+        let result = execute(&args).await;
+        ARMED.store(false, Relaxed);
+        let error = match result {
+            Err(e) if continuous => e,
+            result => return result,
+        };
+        let reason = format!("{error:#}");
+        let limit = root.join("RECORDING_LIMIT_REACHED").exists();
+        if started.elapsed() >= Duration::from_secs(3600) {
+            backoff = 60;
+        }
+        if limit {
+            eprintln!("BLOCKED: {reason}. Preserve recordings, resolve the cause, then restart this service.");
+        } else {
+            eprintln!("Run failed: {reason}. Retrying in {backoff}s.");
+        }
+        let _ = std::fs::create_dir_all(&root);
+        if let Err(e) = journal::write_json(
+            &root.join("blocked.json"),
+            &json!({"state":if limit {"blocked"} else {"retrying"},"reason":reason,"retry_in_s":(!limit).then_some(backoff),"utc_ns":hyperliquid::utc_ns()}),
+        ) {
+            eprintln!("Cannot persist blocked status: {e:#}");
+        }
+        // At the storage limit only shutdown is awaited.
+        tokio::select! { _=shutdown()=>return Ok(()), _=tokio::time::sleep(Duration::from_secs(backoff)), if !limit=>{} }
+        backoff = (backoff * 2).min(1800);
     }
 }
 async fn execute(args: &[String]) -> Result<()> {
@@ -205,7 +242,7 @@ async fn execute(args: &[String]) -> Result<()> {
     anyhow::ensure!(fresh_epoch || prior_manifest.as_ref().is_none_or(|m| m.config.local_timing == cfg.local_timing),
         "changing the local timing profile requires a new paper epoch");
     // A reboot may bring Docker up before DNS/networking. Transient public-API
-    // failures retry; malformed metadata and recovery failures remain blocked.
+    // failures retry here; any other error falls to the retry loop in `main`.
     let mut discovery_backoff = 1;
     let (u, raw) = loop {
         match hyperliquid::discover(&cfg).await {
@@ -266,8 +303,15 @@ async fn execute(args: &[String]) -> Result<()> {
     let created = hyperliquid::utc_ns();
     let mut engine = Engine::new(cfg.clone(), u.clone(), accounts)?;
     engine.model_version = 10;
+    let coins = engine.selected_coins();
+    let sellable = |t: u32| {
+        u.markets.iter().any(|m| {
+            coins.contains(&m.coin) && [(t, u.usdc), (u.usdc, t)].contains(&(m.base, m.quote))
+        })
+    };
     for a in &mut engine.accounts {
         a.upgrade(5, None, u.usdc);
+        a.write_off_unsellable(&sellable, &u);
     }
     engine.paper_epoch = epoch.clone();
     engine.predecessor_run_id = predecessor.clone();
@@ -319,12 +363,15 @@ async fn execute(args: &[String]) -> Result<()> {
         force,
     ));
     let mut seq = 0;
-    let mut last_summary = 0;
+    // The first iteration writes a summary, so every run has a status.json to recover from.
+    let mut last_summary = None;
     let mut stop_reason = "shutdown".to_string();
     let mut failure = None;
     let signal = shutdown();
     tokio::pin!(signal);
+    ARMED.store(true, Relaxed);
     loop {
+        LOOPS.fetch_add(1, Relaxed);
         let deadline = engine.deadline();
         let batch = tokio::select! {
             biased;
@@ -436,7 +483,7 @@ async fn execute(args: &[String]) -> Result<()> {
                 break;
             }
         }
-        if now - last_summary >= 60_000_000_000 {
+        if last_summary.is_none_or(|l| now - l >= 60_000_000_000) {
             let report = engine.report();
             let latency_key = if cfg.local_timing.is_some() { "assumed_arrival_ms" } else { "latency_each_way_ms" };
             println!(
@@ -447,7 +494,7 @@ async fn execute(args: &[String]) -> Result<()> {
                 failure = Some(e);
                 break;
             }
-            last_summary = now;
+            last_summary = Some(now);
         }
     }
     task.abort();

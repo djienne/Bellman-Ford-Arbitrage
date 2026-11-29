@@ -212,7 +212,8 @@ pub fn size(path: &Path) -> Result<u64> {
 /// Closed segments are stored zstd-compressed; the newest segment of a run stays
 /// plain, so live appends, truncated-tail recovery and `last_record` never meet
 /// compressed data. Level 3 measured 7.8x (format 6) and 10.2x (format 5) in 0.4 s
-/// per hourly segment on one core. Level 19 reaches 14x but needs ~90 s inside the
+/// per hourly segment on one core; in the screener (bind mount, 1 CPU) encoding took
+/// a median 5 s, up to 45 s (2026-11). Level 19 reaches 14x but needs ~90 s inside the
 /// screener's 1-CPU quota and would perturb the processing delays it records;
 /// recompress old runs offline if the extra space is ever needed.
 const SEGMENT_ZSTD_LEVEL: i32 = 3;
@@ -383,6 +384,15 @@ impl Journal {
         joined
     }
 }
+/// Bytes a finished background compression saved; failures keep the plain segment.
+fn joined(handle: Option<thread::JoinHandle<Result<u64>>>) -> u64 {
+    let Some(h) = handle else { return 0 };
+    h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("panicked"))).unwrap_or_else(|e| {
+        eprintln!("segment compression skipped, plain copy kept: {e:#}");
+        0
+    })
+}
+
 fn writer(
     dir: &Path,
     manifest: &Manifest,
@@ -395,6 +405,7 @@ fn writer(
     let mut bytes = 0;
     let mut first_ns = 0;
     let mut flushed = Instant::now();
+    let mut compressing: Option<thread::JoinHandle<Result<u64>>> = None;
     let open = |n| -> Result<BufWriter<File>> {
         Ok(BufWriter::new(
             OpenOptions::new()
@@ -422,12 +433,17 @@ fn writer(
                     out.get_ref().sync_all()?;
                     part += 1;
                     out = open(part)?;
-                    // `total` counted the closed segment uncompressed; compression is an
-                    // optimisation and must never stop the recorder.
-                    match compress_segment(&dir.join(format!("events-{:05}.jsonl", part - 1))) {
-                        Ok(saved) => total = total.saturating_sub(saved),
-                        Err(e) => eprintln!("segment compression skipped, plain copy kept: {e:#}"),
-                    }
+                    // Off the writer thread: inline encoding outlasted the record channel
+                    // (overflow 2026-11-10; timings at SEGMENT_ZSTD_LEVEL). `total` counted the
+                    // segment uncompressed; compression is optional and never stops the recorder.
+                    total = total.saturating_sub(joined(compressing.take()));
+                    let plain = dir.join(format!("events-{:05}.jsonl", part - 1));
+                    compressing = Some(thread::spawn(move || {
+                        let t = Instant::now();
+                        let saved = compress_segment(&plain);
+                        eprintln!("{}: compressed in {:.1}s", plain.display(), t.elapsed().as_secs_f64());
+                        saved
+                    }));
                     bytes = 0;
                     first_ns = r.input.process_ns;
                 }
@@ -479,6 +495,7 @@ fn writer(
                     "recording limit reached before final report"
                 );
                 write_json(&dir.join("final.json"), &v)?;
+                joined(compressing.take()); // After final.json: a kill here keeps a clean stop.
                 return Ok(());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {

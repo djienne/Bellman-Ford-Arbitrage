@@ -115,20 +115,15 @@ mod shadow_levels {
     }
 }
 impl Shadow {
-    pub fn remap(&mut self, markets: &BTreeMap<usize, usize>) -> Result<()> {
+    /// Depletion on a removed (delisted) market is dropped with the market.
+    pub fn remap(&mut self, markets: &BTreeMap<usize, usize>) {
         let mut levels = BTreeMap::new();
         for (&(m, side, px), &(public, left)) in &self.levels {
             if let Some(&new) = markets.get(&m) {
                 levels.insert((new, side, px), (public, left));
-            } else {
-                ensure!(
-                    left == public,
-                    "removed market has depleted shadow liquidity"
-                );
             }
         }
         self.levels = levels;
-        Ok(())
     }
     pub fn update(&mut self, up: &Update) {
         self.update_depth(up, Some(20));
