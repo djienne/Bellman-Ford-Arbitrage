@@ -84,6 +84,15 @@ async fn reconnect_requested(rx: &mut mpsc::Receiver<u64>, generation: u64) -> R
         }
     }
 }
+/// Only book frames prove the market feed is alive: hub pongs, subscription acks and account
+/// frames keep arriving while the market data has stopped (hub wedge, 2026-11-29).
+fn market_data(text: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Channel<'a> {
+        channel: &'a str,
+    }
+    serde_json::from_str::<Channel>(text).is_ok_and(|c| matches!(c.channel, "l2Book" | "bbo"))
+}
 pub async fn follow(
     coins: Vec<String>,
     cfg: Config,
@@ -134,8 +143,7 @@ pub async fn follow_extra(
                             // Receipt is stamped immediately after the application receives the frame.
                             let received=clock.ns();let utc=utc_ns();
                             match msg {
-                                // Hub pongs prove only the hub is up; silent market data reconnects.
-                                Some(Ok(Message::Text(text)))=>{if text.len()>=64||!text.contains("\"pong\""){last=Instant::now();}tx.try_send(Wire{generation,receipt_ns:received,utc_ns:utc,event:InputKind::Frame{text}}).context("ingestion overflow: incomplete segment")?;},
+                                Some(Ok(Message::Text(text)))=>{if market_data(&text){last=Instant::now();}tx.try_send(Wire{generation,receipt_ns:received,utc_ns:utc,event:InputKind::Frame{text}}).context("ingestion overflow: incomplete segment")?;},
                                 Some(Ok(Message::Ping(p)))=>{match timeout(Duration::from_secs(5),write.send(Message::Pong(p))).await{Ok(Ok(()))=>{},other=>break Err(anyhow::anyhow!("pong write failed: {other:?}"))}},
                                 Some(Ok(Message::Close(_)))|None=>break Err(anyhow::anyhow!("server closed stream")),
                                 Some(Err(e))=>break Err(e.into()),_=>{}
@@ -187,6 +195,20 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+    #[test]
+    fn only_book_frames_reset_the_silence_timer() {
+        assert!(market_data(r#"{"channel": "l2Book", "data": {"coin": "@107"}, "_hub": {"received_ns": 1}}"#));
+        assert!(market_data(r#"{"channel":"bbo","data":{}}"#));
+        for other in [
+            r#"{"channel": "pong"}"#,
+            r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"@107"}}}"#,
+            r#"{"channel": "hubStatus", "data": {"registered": ["@107"]}}"#,
+            r#"{"channel":"orderUpdates","data":[]}"#,
+            "not json",
+        ] {
+            assert!(!market_data(other), "{other}");
+        }
     }
     #[test]
     fn depth_mode_is_explicit_and_legacy_config_remains_slow() {

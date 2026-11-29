@@ -544,8 +544,8 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
     let alternative = options.is_counterfactual();
     let model = options.execution_model;
     ensure!(
-        model.is_none_or(|m| matches!(m, 3..=10)),
-        "execution model must be 3 through 10"
+        model.is_none_or(|m| matches!(m, 3..=11)),
+        "execution model must be 3 through 11"
     );
     ensure!(
         !options.verify || !alternative,
@@ -553,7 +553,7 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
     );
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=11), "unsupported recording format");
+    ensure!(matches!(m.format, 1..=12), "unsupported recording format");
     let mut cfg = m.config;
     if let Some(t) = options.local_timing {
         ensure!(model.is_none_or(|v| v >= 9), "local timing requires model 9 or later");
@@ -611,6 +611,7 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
     let mut rates = Vec::with_capacity(engine.routes.len());
     let files = event_files(dir)?;
     let mut available = 0;
+    let mut checkpointed = false;
     let mut archive = ArchiveReader::default();
     for (fi, path) in files.iter().enumerate() {
         let mut reader = open_segment(path)?;
@@ -677,6 +678,7 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
                         "terminal account checkpoint differs from replay"
                     );
                     events.push(c.clone());
+                    checkpointed = true;
                 }
                 ensure!(
                     events == rec.events,
@@ -695,6 +697,19 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
                     .record(rec.completed_ns.saturating_sub(rec.input.process_ns));
             }
         }
+    }
+    if options.verify {
+        // Segment names stay contiguous if trailing segments are lost, so a clean recording
+        // must reach its terminal checkpoint; any other run verifies only its durable prefix.
+        let clean = File::open(dir.join("final.json")).ok()
+            .and_then(|f| serde_json::from_reader::<_, Value>(BufReader::new(f)).ok())
+            .is_some_and(|v| v["recording_complete"] == true);
+        ensure!(!clean || checkpointed, "clean recording ends before its terminal checkpoint: journal incomplete");
+        eprintln!(
+            "verified through sequence {}{}",
+            engine.last_sequence,
+            if checkpointed { ", the terminal checkpoint" } else { "; no clean stop, so this is the durable prefix" }
+        );
     }
     Ok(engine)
 }
@@ -804,7 +819,7 @@ fn last_record(path: &Path) -> Result<Record> {
 pub fn recover(dir: &Path) -> Result<(Universe, Vec<Account>)> {
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=11), "unsupported recovery format");
+    ensure!(matches!(m.format, 1..=12), "unsupported recovery format");
     if m.format >= 3 && dir.join("final.json").exists() {
         let report: Value =
             serde_json::from_reader(BufReader::new(File::open(dir.join("final.json"))?))?;
@@ -814,11 +829,12 @@ pub fn recover(dir: &Path) -> Result<(Universe, Vec<Account>)> {
             return Ok((m.universe.clone(), validate_checkpoint(&m, &report, &last)?));
         }
     }
-    // Unclean stop: resume from the newest minute summary, written only after every
-    // earlier record was synced. Replaying a weeks-long run takes hours and needs every
+    // Unclean stop: resume from the newest summary, written only after every earlier
+    // record was synced. Replaying a weeks-long run takes hours and needs every
     // archived frame; the hub publishes before fsync, so an unclean hub stop loses some.
-    // Ceiling: activity after that summary (<= ~60 s) is not applied; in-flight attempts
-    // are settled (model 10) or paused (older) in main. Replay stays the
+    // Since model 11 it is also rewritten within 1 s of an order or fill event, so at most
+    // ~1 s of account activity is lost (plus <= 60 s of shadow depletion); in-flight
+    // attempts are settled (model 10+) or paused (older) in main. Replay stays the
     // fallback for runs that ended before their first summary.
     if let Ok(file) = File::open(dir.join("status.json")) {
         let status: Value = serde_json::from_reader(BufReader::new(file))?;

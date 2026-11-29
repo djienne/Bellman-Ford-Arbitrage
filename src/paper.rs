@@ -1020,14 +1020,24 @@ impl Account {
         if let Some(mut a) = self.attempt.clone() {
             match remap_attempt(&mut a) {
                 Ok(()) => self.attempt = Some(a),
-                Err(e) => self.drop_attempt(&format!("{e:#}")),
+                Err(e) => {
+                    // An observed fill happened before the delisting: settle it on the old
+                    // market identities first; the balances below are remapped or written off.
+                    // Failing here would fail every restart, so fall back to the plain drop.
+                    if let Err(s) = self.settle_interrupted(old) {
+                        eprintln!("restart could not settle the in-flight fill: {s:#}");
+                    }
+                    self.drop_attempt(&format!("{e:#}"), old.usdc);
+                }
             }
         }
         let mut kept = Balances::new();
         for (t, q) in std::mem::take(&mut self.balances) {
             match check_token(t) {
                 Ok(j) => drop(kept.insert(j, q)),
-                Err(_) if q != Decimal::ZERO => self.write_off(old.tokens[&t].name.clone(), q),
+                Err(_) if q != Decimal::ZERO => {
+                    self.write_off(old.tokens.get(&t).map_or_else(|| t.to_string(), |x| x.name.clone()), q)
+                }
                 Err(_) => {}
             }
         }
@@ -1055,22 +1065,26 @@ impl Account {
             b.iter().filter(|(&t, q)| t != u.usdc && !q.is_zero() && !sellable(t)).map(|(&t, _)| t).collect()
         };
         if self.attempt.as_ref().is_some_and(|a| !stuck(&a.holdings).is_empty()) {
-            self.drop_attempt("holds an unsellable token");
+            self.drop_attempt("holds an unsellable token", u.usdc);
         }
         for t in stuck(&self.balances) {
             let q = self.balances.remove(&t).unwrap();
             self.write_off(u.tokens[&t].name.clone(), q);
         }
     }
-    /// Ends an attempt at restart without trading; its holdings rejoin the balances.
-    fn drop_attempt(&mut self, why: &str) {
+    /// Ends an attempt at restart without trading; its holdings rejoin the balances. Its cash
+    /// movement is booked like any finished attempt, outside performance, so `cash_change`
+    /// still equals USDC minus opening cash.
+    fn drop_attempt(&mut self, why: &str, usdc: u32) {
         let Some(a) = self.attempt.take() else { return };
         eprintln!("restart ended attempt on {}: {why}", a.route);
+        let cash = amount(&a.holdings, usdc) - a.start;
         for (t, q) in a.holdings {
             add(&mut self.balances, t, q);
         }
         if let Some(m) = &mut self.model5 {
             m.retries.clear();
+            m.cash_change += cash;
         }
     }
     fn write_off(&mut self, token: String, qty: Decimal) {

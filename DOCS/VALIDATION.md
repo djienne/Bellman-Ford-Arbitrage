@@ -2,6 +2,34 @@
 
 Chronological evidence, 28–30 September 2026. Each section's counts, quotas, paths and source hashes describe that dated run. The initial public tests were paper-only; the later [bounded live tests](#bounded-mainnet-spot-execution-30-september-2026) and [residual cleanup retest](#residual-sizing-and-immediate-real-cleanup-30-september-2026) used real orders. None establishes profitable live arbitrage. Current operating instructions are in the [README](../README.md).
 
+## Review fixes, paper model 11 — 29 November 2026
+
+Two GPT-6.2-Astra reviews (commit `2e47671` and the whole project) were checked against the code; real findings are fixed here. The dry-run epoch `model10-2026-11-25` continues: no new epoch, accounts carried over.
+
+**Changes.**
+- **Stale hub book (model 11, format 12):** the hub resends its cached book on each subscribe, so after a reconnect an old book counted as just received for one quote age. Engine books are now aged from the hub's receipt (`_hub.received_ns`, same host clock); a book that waited longer than every age limit is dropped, because the receipt clock starts at zero with the process and cannot be back-dated further. Model ≤ 10 tapes replay unchanged.
+- **Restart bookkeeping:** a delisting that ends an attempt first settles an observed fill on the old market identities, and books the attempt's cash in `cash_change` (it had been refunded, and `cash_change` no longer equalled USDC minus opening cash).
+- **Write-off check:** uses the T/USDC market cleanup actually sells on; a USDC/T market no longer counts.
+- **Hub silence:** only `l2Book`/`bbo` frames reset the timer (was: anything but a short pong).
+- **Unclean stops:** `status.json` is also rewritten within 1 s of any order or fill event (at most once a second), so an unclean stop rolls back at most ~1 s of account activity instead of up to 60 s. Not yet exercised live: no order occurred during the rehearsals.
+- **`replay --verify`:** a clean recording must reach its terminal checkpoint; the verified endpoint is printed.
+- Recovery and replay accept format 12; the watchdog is disarmed during finalization; a malformed predecessor balance no longer panics.
+
+**Checks.** All at 1 CPU on separate run folders; the live bot kept running.
+
+| Check | Result |
+|---|---|
+| Release suite | 69 research tests, 6 unit tests, 1 allocation test pass, no warnings. New: a 5 s hub-resent book is fresh under model 10 and stale under 11, while a 1 ms relay stays fresh; on the production hot path (`step_hot`) the 5 s book produces no `reserved` and the 1 ms relay does; a delisting keeps an observed leg-1 fill and keeps `cash_change == USDC − opening cash`; only book frames reset the silence timer. |
+| Stale-book exposure of the model-10 epoch (all three runs; dwell = bellman receipt UTC − hub receipt UTC) | 13 of 22.9 M frames waited > 1 s in the hub (worst 1114.8 s), all in two reconnect bursts; the 2026-11-28 run had none. No entry came within 37 h of one. About 145 frames waited 0.1–1 s; they were within the quote age and were not checked against entries. |
+| Resume rehearsal: copy of the live pointer, manifest and status (unclean path), new image, 120 s | Format 12, epoch `model10-2026-11-25`, accounts 23/6, 24/9, 32/21 completed/failed, USDC 10023.45 / 10012.85 / 10035.52, unpaused, clean `final.json`. A second 60 s run resumed the format-12 run with the same accounts. |
+| `replay --verify` of a 90 s model-11 rehearsal on the final image | Verified through sequence 9100, the terminal checkpoint. |
+| `replay --verify` of that run with its journal removed | Fails: "clean recording ends before its terminal checkpoint". |
+| `replay --verify` of the model-10 run `run-1795867799795806149` (28 segments, 2026-11-28 12:09 → 11-29 15:19, clean stop) on the new image | Verified through sequence 7 845 087, the terminal checkpoint: model 10 is unchanged. Four archive reads returned 503 while hub compaction replaced files and succeeded on retry. |
+
+**Limits.**
+- The deploy is fix-forward only: the model-10 build rejects format 12, so once a model-11 run exists it cannot be resumed by `:selfrecovery`.
+- The hot screen still counts a resent stale book for one quote age (coverage statistics only).
+
 ## Self-recovery — 27 November 2026
 
 Model 10 stopped accounts pausing, but the process could still stop for good. Any error, transient or not, wrote `runs/blocked.json` and left a live process waiting for an operator. Docker never restarted it, because the process was still running.

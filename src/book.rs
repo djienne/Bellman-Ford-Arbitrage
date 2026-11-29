@@ -33,6 +33,8 @@ pub struct Update {
     pub market: usize,
     pub depth: bool,
     pub observation: Observation,
+    /// Hub receipt (UTC ns) of a frame relayed by the central hub; `None` for direct frames.
+    pub hub_received_ns: Option<u64>,
 }
 
 /// A single observed side. Never splice a changed BBO into older deeper levels.
@@ -123,6 +125,7 @@ pub fn parse(
     Ok(Some(Update {
         market,
         depth,
+        hub_received_ns: v["_hub"]["received_ns"].as_u64(),
         observation: Observation {
             exchange_ms: time,
             receipt_ns,

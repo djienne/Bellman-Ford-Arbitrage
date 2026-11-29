@@ -142,6 +142,23 @@ pub struct Engine {
     pub diagnostic_journal: Vec<Value>,
     reconcile: Option<(u64, u64)>,
 }
+/// Paper order and fill events: the ones that change an account's balances or exposure.
+pub fn execution_event(v: &Value) -> bool {
+    matches!(
+        v["type"].as_str(),
+        Some(
+            "reserved"
+                | "submitted"
+                | "arrived"
+                | "confirmed"
+                | "unobservable"
+                | "assumed_cancelled"
+                | "execution_unresolved"
+                | "order_rejected"
+                | "attempt_ended"
+        )
+    )
+}
 impl Engine {
     /// Separate live processes use the detector without any simulated funding.
     /// Ordinary constructors still validate every persisted paper scenario.
@@ -278,22 +295,7 @@ impl Engine {
             self.diagnostic_journal.extend(
                 events
                     .iter()
-                    .filter(|v| {
-                        matches!(
-                            v["type"].as_str(),
-                            Some(
-                                "reserved"
-                                    | "submitted"
-                                    | "arrived"
-                                    | "confirmed"
-                                    | "unobservable"
-                                    | "assumed_cancelled"
-                                    | "execution_unresolved"
-                                    | "order_rejected"
-                                    | "attempt_ended"
-                            )
-                        )
-                    })
+                    .filter(|v| execution_event(v))
                     .cloned(),
             );
         }
@@ -408,9 +410,21 @@ impl Engine {
                     .record(input.process_ns - input.receipt_ns);
                 if self.connected && input.generation == self.generation {
                     match book::parse(text, &self.universe, input.receipt_ns, input.process_ns) {
-                        Ok(Some(up)) => {
+                        Ok(Some(mut up)) => {
+                            // Model 11: the hub resends its cached book on each subscribe, so after a
+                            // reconnect an old book looked just received. Age frames from the hub's
+                            // receipt (same host clock; normally <1 ms). One older than every age
+                            // limit is dropped: the receipt clock starts with the process and cannot
+                            // be back-dated past zero. The hot screen still counts such a book for one
+                            // quote age, but entries and fills use these books.
+                            let dwell = up
+                                .hub_received_ns
+                                .filter(|_| self.model_version >= 11 && input.receipt_utc_ns > 0)
+                                .map_or(0, |hub| input.receipt_utc_ns.saturating_sub(hub));
+                            up.observation.receipt_ns = up.observation.receipt_ns.saturating_sub(dwell);
+                            let usable = dwell <= self.config.quote_age_ms.max(self.config.depth_age_ms) * 1_000_000;
                             let m = up.market;
-                            if self.books[m].apply(&up) {
+                            if usable && self.books[m].apply(&up) {
                                 self.stats.accepted_books += 1;
                                 for a in &mut self.accounts {
                                     a.shadow.update_model(

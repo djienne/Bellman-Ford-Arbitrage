@@ -2920,3 +2920,76 @@ fn delisted_tokens_are_written_off_at_restart_and_trading_resumes() {
     assert!(at("residual_cleanup") < at("reserved"), "A is sold, then trading resumes");
     assert!(e.accounts[0].attempt.is_none() && e.accounts[0].paused.is_none());
 }
+
+#[test]
+fn model11_ages_a_hub_resent_book_from_the_hub_receipt() {
+    // The hub resends its cached book on each subscribe: after a reconnect an 18-minute-old
+    // book looked just received (2026-11-26 tape; GPT-6.2 review 2026-11-29).
+    let cfg = Config { quote_age_ms: 1000, depth_age_ms: 1000, ..config() };
+    let now = 10_000_000_000;
+    for (model, in_hub_ms, fresh) in [(10, 5000, true), (11, 5000, false), (11, 1, true)] {
+        let mut e = Engine::new(cfg.clone(), universe(&cfg), None).unwrap();
+        e.model_version = model;
+        step(&mut e, 0, InputKind::Open);
+        let mut frame: Value = serde_json::from_str(&raw(0, "9.99", "10", "1000", 1)).unwrap();
+        // `input` stamps receipt UTC at now + 1 s.
+        frame["_hub"] = json!({"received_ns": now + 1_000_000_000 - in_hub_ms * 1_000_000});
+        step(&mut e, now, InputKind::Frame { text: frame.to_string() });
+        assert_eq!(e.books[0].top(now, &e.config).is_some(), fresh, "model {model}, {in_hub_ms} ms in hub");
+    }
+}
+
+#[test]
+fn model11_hot_path_does_not_enter_on_a_hub_resent_book() {
+    // Production enters through `step_hot`, whose screen still sees the resent book as fresh.
+    let cfg = Config { quote_age_ms: 1000, depth_age_ms: 1000, ..config() };
+    let u = universe(&cfg);
+    for (in_hub_ms, enters) in [(5000, false), (1, true)] {
+        let mut e = Engine::new(cfg.clone(), u.clone(), None).unwrap();
+        e.model_version = 11;
+        for a in &mut e.accounts {
+            a.upgrade(5, None, 0);
+        }
+        let mut hot = bellman_arb::hot::Core::new(&u, &e.routes, &cfg);
+        let mut rates = Vec::with_capacity(e.routes.len());
+        let base = 10_000_000_000; // hub receipts below must not underflow
+        let mut stream = vec![(base, InputKind::Open)];
+        for (m, b, a) in [(0, "9.99", "10"), (1, "2.02", "2.021"), (2, "5", "5.001")] {
+            let now = base + 10 + m as u64 * 10;
+            let mut frame: Value = serde_json::from_str(&raw(m, b, a, "1000", 1)).unwrap();
+            frame["_hub"] = json!({"received_ns": now + 1_000_000_000 - in_hub_ms * 1_000_000});
+            stream.push((now, InputKind::Frame { text: frame.to_string() }));
+        }
+        let mut events = vec![];
+        for (now, kind) in stream {
+            let mut x = input(&e, now, kind);
+            (x.hot_started_ns, x.hot_done_ns, x.process_ns) = (now + 1, now + 2, now + 3);
+            hot.evaluate(bellman_arb::hot::normalize(&x.event, &u, x.generation, x.receipt_ns), x.hot_started_ns, &mut rates);
+            let mut ev = e.step_hot(&x, &rates).unwrap();
+            e.complete_step(&x, now + 4, &mut ev).unwrap();
+            events.extend(ev);
+        }
+        assert_eq!(events.iter().any(|v| v["type"] == "reserved"), enters, "{in_hub_ms} ms in hub");
+    }
+}
+
+#[test]
+fn restart_delisting_keeps_an_observed_fill_and_books_its_cash() {
+    // GPT-6.2 review 2026-11-29: dropping the attempt refunded USDC already spent on leg 1,
+    // and the dropped attempt's cash never reached `cash_change`.
+    let mut e = entered(config(), 10, 1);
+    let d = e.deadline().unwrap();
+    step(&mut e, d, InputKind::Clock); // leg 1 arrives: fill observed, not yet confirmed
+    let old = e.universe.clone();
+    let mut a = e.accounts[0].clone();
+    let p = a.attempt.as_ref().unwrap().pending.as_ref().unwrap();
+    assert!(p.arrived && p.fill.is_some());
+    let mut delisted = old.clone(); // B and both of its markets vanish; leg 1 (A/USDC) survives
+    delisted.tokens.remove(&2);
+    delisted.markets.truncate(1);
+    a.remap(&old, &delisted).unwrap();
+    assert!(a.attempt.is_none() && a.paused.is_none());
+    assert!(a.balances[&1] > Decimal::ZERO, "the bought A is kept, not refunded as USDC");
+    let m = a.model5.as_ref().unwrap();
+    assert_eq!(m.cash_change, a.balances[&0] - m.opening_cash);
+}

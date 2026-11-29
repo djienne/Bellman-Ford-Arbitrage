@@ -118,7 +118,7 @@ async fn execute(args: &[String]) -> Result<()> {
             .transpose()?;
         anyhow::ensure!(
             !args.iter().any(|a| a == "--execution-model") || execution_model.is_some(),
-            "execution model requires 3 through 10"
+            "execution model requires 3 through 11"
         );
         anyhow::ensure!(
             !args.iter().any(|a| a == "--new-paper-epoch"),
@@ -302,12 +302,11 @@ async fn execute(args: &[String]) -> Result<()> {
     }
     let created = hyperliquid::utc_ns();
     let mut engine = Engine::new(cfg.clone(), u.clone(), accounts)?;
-    engine.model_version = 10;
+    engine.model_version = 11;
     let coins = engine.selected_coins();
+    // The same market cleanup sells on (T/USDC), and it must be subscribed.
     let sellable = |t: u32| {
-        u.markets.iter().any(|m| {
-            coins.contains(&m.coin) && [(t, u.usdc), (u.usdc, t)].contains(&(m.base, m.quote))
-        })
+        bellman_arb::quantity::direct_sell(t, &u).is_some_and(|e| coins.contains(&u.markets[e.market].coin))
     };
     for a in &mut engine.accounts {
         a.upgrade(5, None, u.usdc);
@@ -365,6 +364,7 @@ async fn execute(args: &[String]) -> Result<()> {
     let mut seq = 0;
     // The first iteration writes a summary, so every run has a status.json to recover from.
     let mut last_summary = None;
+    let mut unsaved = false;
     let mut stop_reason = "shutdown".to_string();
     let mut failure = None;
     let signal = shutdown();
@@ -447,6 +447,7 @@ async fn execute(args: &[String]) -> Result<()> {
                 }
             }
         }
+        unsaved |= events.iter().any(bellman_arb::engine::execution_event);
         if let Err(e) = journal.record(Record {
             input,
             completed_ns: completed,
@@ -483,7 +484,10 @@ async fn execute(args: &[String]) -> Result<()> {
                 break;
             }
         }
-        if last_summary.is_none_or(|l| now - l >= 60_000_000_000) {
+        // Unclean stops resume from status.json, so after an order or fill event it is rewritten
+        // within 1 s (at most once a second during a burst), not only once a minute.
+        if last_summary.is_none_or(|l| now - l >= if unsaved { 1_000_000_000 } else { 60_000_000_000 }) {
+            unsaved = false;
             let report = engine.report();
             let latency_key = if cfg.local_timing.is_some() { "assumed_arrival_ms" } else { "latency_each_way_ms" };
             println!(
@@ -497,6 +501,7 @@ async fn execute(args: &[String]) -> Result<()> {
             last_summary = Some(now);
         }
     }
+    ARMED.store(false, Relaxed); // Finalization may wait on a slow journal; it is not a hang.
     task.abort();
     pipeline.abort();
     if let Some(e) = &failure {
