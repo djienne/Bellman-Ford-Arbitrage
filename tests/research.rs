@@ -2940,6 +2940,52 @@ fn model11_ages_a_hub_resent_book_from_the_hub_receipt() {
 }
 
 #[test]
+fn model12_skips_an_entry_whose_bailout_would_lose_too_much() {
+    // 2026-11-30: a partial first fill on a 0.41 / 1.74 book went to cleanup, which sold at
+    // the bid and lost 17.91 of 25 USDC. Here leg 1 buys A at 10 while its bid is 5.
+    for model in [11, 12] {
+        let cfg = config();
+        let mut e = Engine::new(cfg.clone(), universe(&cfg), None).unwrap();
+        e.model_version = model;
+        for a in &mut e.accounts {
+            a.upgrade(5, None, 0);
+        }
+        step(&mut e, 0, InputKind::Open);
+        step(&mut e, 1, l2(1, "2.02", "2.021", 1));
+        step(&mut e, 2, l2(2, "5", "5.001", 1));
+        let decided = step(&mut e, 3, l2(0, "5", "10", 1));
+        let entered = decided.iter().any(|v| v["type"] == "submitted");
+        assert_eq!(entered, model == 11, "model {model}");
+        if model == 12 {
+            assert!(e.accounts[0].attempt.is_none() && e.accounts[0].paused.is_none());
+            // The same route with a tight first-leg book is entered, and reports its bound.
+            let ev = step(&mut e, 4, l2(0, "9.99", "10", 2));
+            let reserved = ev.iter().find(|v| v["type"] == "reserved").unwrap();
+            let bps = dec(reserved["data"]["bailout_loss_bps"].as_str().unwrap()).unwrap();
+            assert_eq!(bps, Decimal::from(10), "bought at 10, bid 9.99, no fee");
+            assert!(ev.iter().any(|v| v["type"] == "submitted"));
+        }
+    }
+}
+
+#[test]
+fn model12_cleans_up_a_later_leg_repriced_far_below_plan() {
+    // 2026-11-21: leg 3 sold HYPE at 55.10, 0.4 s after leg 2 bought it at 58.69, into a hole
+    // in the HYPE/USDT0 book, and lost 631 bps while HYPE/USDC still bid 58.86. Here the
+    // leg-2 bid falls 6% after entry while A/USDC still bids 9.99.
+    for (model, lost) in [(11, "5"), (12, "0.1")] {
+        let mut e = entered(config(), model, 1);
+        step(&mut e, 800_000_000, l2(1, "1.9", "2.021", 2));
+        let ev = settle(&mut e);
+        let moved = |v: &&Value| v["type"] == "order_rejected" && v["data"]["reason"] == "planned_price_moved";
+        assert_eq!(ev.iter().any(|v| moved(&v)), model == 12, "model {model}");
+        let a = &e.accounts[0];
+        assert!(a.attempt.is_none() && a.paused.is_none());
+        assert_eq!(Decimal::from(10000) - a.balances[&e.universe.usdc], dec(lost).unwrap(), "model {model}");
+    }
+}
+
+#[test]
 fn model11_hot_path_does_not_enter_on_a_hub_resent_book() {
     // Production enters through `step_hot`, whose screen still sees the resent book as fresh.
     let cfg = Config { quote_age_ms: 1000, depth_age_ms: 1000, ..config() };

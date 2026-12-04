@@ -50,6 +50,7 @@ pub struct Config {
     pub aligned_quote_token_ids: Vec<u32>,
     pub slippage_bps: Decimal,
     pub unwind_slippage_bps: Decimal,
+    pub max_bailout_loss_bps: Decimal,
     pub quote_age_ms: u64,
     pub depth_age_ms: u64,
     pub l2_fast: bool,
@@ -77,6 +78,8 @@ impl Default for Config {
             aligned_quote_token_ids: vec![],
             slippage_bps: Decimal::from(2),
             unwind_slippage_bps: Decimal::from(50),
+            // Model 12 entry bound; see `quantity::bailout_loss_bps`.
+            max_bailout_loss_bps: Decimal::from(100),
             quote_age_ms: 1000,
             depth_age_ms: 1000,
             // Missing in old manifests: preserve their default twenty-level feed.
@@ -146,7 +149,8 @@ impl Config {
                 && self.slippage_bps >= Decimal::ZERO
                 && self.slippage_bps < Decimal::from(1000)
                 && self.unwind_slippage_bps >= Decimal::ZERO
-                && self.unwind_slippage_bps < Decimal::from(1000),
+                && self.unwind_slippage_bps < Decimal::from(1000)
+                && self.max_bailout_loss_bps >= Decimal::ZERO,
             "invalid threshold/slippage"
         );
         ensure!(

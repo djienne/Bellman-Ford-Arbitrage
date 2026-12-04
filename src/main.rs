@@ -118,7 +118,7 @@ async fn execute(args: &[String]) -> Result<()> {
             .transpose()?;
         anyhow::ensure!(
             !args.iter().any(|a| a == "--execution-model") || execution_model.is_some(),
-            "execution model requires 3 through 11"
+            "execution model requires 3 through 12"
         );
         anyhow::ensure!(
             !args.iter().any(|a| a == "--new-paper-epoch"),
@@ -302,7 +302,7 @@ async fn execute(args: &[String]) -> Result<()> {
     }
     let created = hyperliquid::utc_ns();
     let mut engine = Engine::new(cfg.clone(), u.clone(), accounts)?;
-    engine.model_version = 11;
+    engine.model_version = 12;
     let coins = engine.selected_coins();
     // The same market cleanup sells on (T/USDC), and it must be subscribed.
     let sellable = |t: u32| {

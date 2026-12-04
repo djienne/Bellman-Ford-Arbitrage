@@ -544,8 +544,8 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
     let alternative = options.is_counterfactual();
     let model = options.execution_model;
     ensure!(
-        model.is_none_or(|m| matches!(m, 3..=11)),
-        "execution model must be 3 through 11"
+        model.is_none_or(|m| matches!(m, 3..=12)),
+        "execution model must be 3 through 12"
     );
     ensure!(
         !options.verify || !alternative,
@@ -553,7 +553,7 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
     );
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=12), "unsupported recording format");
+    ensure!(matches!(m.format, 1..=13), "unsupported recording format");
     let mut cfg = m.config;
     if let Some(t) = options.local_timing {
         ensure!(model.is_none_or(|v| v >= 9), "local timing requires model 9 or later");
@@ -717,7 +717,7 @@ pub fn replay_with_options(dir: &Path, options: ReplayOptions) -> Result<Engine>
 /// Counterfactual replays print account outcomes to stderr; the report holds only end state.
 fn trace(events: &[Value]) {
     for v in events.iter().filter(|v| {
-        matches!(v["type"].as_str(), Some("attempt_ended" | "assumed_cancelled" | "execution_unresolved"))
+        matches!(v["type"].as_str(), Some("reserved" | "order_rejected" | "attempt_ended" | "assumed_cancelled" | "execution_unresolved"))
     }) {
         eprintln!("{v}");
     }
@@ -819,7 +819,7 @@ fn last_record(path: &Path) -> Result<Record> {
 pub fn recover(dir: &Path) -> Result<(Universe, Vec<Account>)> {
     let m: Manifest =
         serde_json::from_reader(BufReader::new(File::open(dir.join("manifest.json"))?))?;
-    ensure!(matches!(m.format, 1..=12), "unsupported recovery format");
+    ensure!(matches!(m.format, 1..=13), "unsupported recovery format");
     if m.format >= 3 && dir.join("final.json").exists() {
         let report: Value =
             serde_json::from_reader(BufReader::new(File::open(dir.join("final.json"))?))?;

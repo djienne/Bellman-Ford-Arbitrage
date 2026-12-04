@@ -348,6 +348,9 @@ pub struct LivePlan {
     pub cash_profit: Decimal,
     pub opening_inventory_debit: Decimal,
     pub estimate: Estimate,
+    /// Model 12, set by the entry decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bailout_loss_bps: Option<Decimal>,
 }
 
 fn buy_to_receive(net: Decimal, fee: Decimal, dp: u32, atomic_dp: u32) -> Result<Decimal> {
@@ -515,7 +518,59 @@ pub fn pooled_plan(
             inventory,
             execution_sources: Some(sources),
         },
+        bailout_loss_bps: None,
     })
+}
+
+/// Model 12: the worst loss, in bps of the start amount, from selling what the plan holds
+/// after any leg but the last straight to USDC at the current bid. That is what cleanup
+/// does when the next leg fails or fills in part. 2026-11-30: 13.46 of a token bought at
+/// 1.74 USDC went at its 0.41 bid and lost 17.91 of 25 USDC in two accounts.
+/// A whole lot with no fresh direct bid counts as worthless.
+/// Ceiling: top bid only, and at decision time only: cleanup still sells into a bid that
+/// collapses during the attempt. If sizes outgrow the top level, walk the levels like
+/// `prepare_cleanup`.
+pub fn bailout_loss_bps(
+    plan: &LivePlan,
+    books: &[Book],
+    u: &Universe,
+    cfg: &Config,
+    now: u64,
+    shadow: &Shadow,
+) -> Decimal {
+    let value = |b: &Balances| -> Decimal {
+        b.iter()
+            .map(|(&t, &q)| {
+                if t == u.usdc {
+                    return q;
+                }
+                let dp = u.tokens[&t].sz_decimals;
+                direct_sell(t, u)
+                    .and_then(|e| {
+                        let view = books[e.market].execution_side(false, now, cfg, None, 5).ok()?;
+                        let net = Decimal::ONE - u.markets[e.market].fee;
+                        mul(mul(floor(q, dp), view.rows.first()?.px).ok()?, net).ok()
+                    })
+                    .unwrap_or_default()
+            })
+            .sum()
+    };
+    let total_loss = Decimal::from(10000);
+    let mut balances = plan.opening.clone();
+    let mut hypothetical = shadow.clone();
+    let before = value(&balances);
+    let mut worst = Decimal::ZERO;
+    for o in plan.orders.split_last().map_or(&[][..], |(_, rest)| rest) {
+        let book = &books[o.edge.market];
+        let Ok(f) = execute_model(o, book, u, cfg, now, Some(&mut hypothetical), 4) else {
+            return total_loss;
+        };
+        if apply_fill(&mut balances, o.edge, &f, u).is_err() {
+            return total_loss;
+        }
+        worst = worst.max(before - value(&balances));
+    }
+    div(worst, plan.estimate.start).map_or(total_loss, |r| r * total_loss)
 }
 pub fn execute(
     order: &Order,

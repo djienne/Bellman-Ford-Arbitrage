@@ -554,7 +554,7 @@ impl Engine {
                         if start > quantity::amount(&a.balances, self.universe.usdc) {
                             continue;
                         }
-                        if let Ok(p) = quantity::pooled_plan(
+                        if let Ok(mut p) = quantity::pooled_plan(
                             r,
                             start,
                             &a.balances,
@@ -578,7 +578,16 @@ impl Engine {
                                     )
                                 });
                             if arrives_fresh && (forced || p.estimate.bps > self.config.min_profit_bps) {
-                                plans.push(p);
+                                // Model 12: skip an entry whose bail-out would cost too much.
+                                // Cleanup itself is unchanged and sells at whatever bid it finds.
+                                if self.model_version >= 12 {
+                                    p.bailout_loss_bps = Some(quantity::bailout_loss_bps(
+                                        &p, &self.books, &self.universe, &self.config, self.now, &a.shadow,
+                                    ));
+                                }
+                                if p.bailout_loss_bps.is_none_or(|b| b <= self.config.max_bailout_loss_bps) {
+                                    plans.push(p);
+                                }
                             }
                         }
                     }
