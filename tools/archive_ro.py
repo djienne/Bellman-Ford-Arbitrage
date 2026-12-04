@@ -2,9 +2,9 @@
 
 The hub's own replay_partition, run in a separate process over a mount that holds only events/
 (no spool/). A replay served from here neither reads the hub's live WAL nor loads the hub
-process. Reason: all three known hub spool anomalies (2026-11-21, 2026-11-29, 2026-12-04) fell
-inside a replay that read /events on the live hub. Errors return 503 like the hub, so a read that
-races compaction is retried by the replay.
+process. Reason: the hub tore its spool during a replay it was serving on 2026-12-04, and two
+earlier spool incidents (2026-11-21, 2026-11-29) line up with replays by commit time. Errors
+return 503 like the hub, so a read that races compaction is retried by the replay.
 """
 import json
 import sys

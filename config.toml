@@ -11,6 +11,7 @@ taker_fee_bps = "7"
 aligned_quote_token_ids = [] # Only verified fee classifications belong here.
 slippage_bps = "2"
 unwind_slippage_bps = "50"
+max_bailout_loss_bps = "100" # Model 12: skip an entry, or a re-priced later leg, that could lose more than this.
 quote_age_ms = 1000
 depth_age_ms = 1000
 l2_fast = true # Faster snapshots, five levels per side; fills use only received depth.

@@ -84,7 +84,7 @@ docker compose run --rm -e $a screener replay runs/run-... --execution-model 5
 docker compose --profile tools rm -sf archive
 ```
 
-**Do not replay through the live hub** (the Compose default `HL_ARCHIVE_HTTP`). On 2026-12-04 the hub corrupted its spool 12 minutes into a replay and relayed nothing for 95 minutes; two earlier hub incidents also fell inside replays. `tools/archive_ro.py` serves the same archived frames from a separate process that never opens the hub's spool. Frames of the last few minutes are only in the spool, so wait about 3 minutes after a run ends before replaying it. See [validation](DOCS/VALIDATION.md#paper-model-12-bounded-bail-out--4-december-2026).
+**Do not replay through the live hub** (the Compose default `HL_ARCHIVE_HTTP`). On 2026-12-04 the hub corrupted its spool 12 minutes into a replay and relayed nothing for 95 minutes; two earlier hub incidents line up with replays, judging by commit times. `tools/archive_ro.py` serves the same archived frames from a separate process that never opens the hub's spool. Frames of the last few minutes are only in the spool, so wait about 3 minutes after a run ends before replaying it. See [validation](DOCS/VALIDATION.md#paper-model-12-bounded-bail-out--4-december-2026).
 
 `--verify` re-checks every recorded engine event under the original assumptions. Latency, freshness, execution-model or forced-entry overrides use fresh, independent accounts and cannot be combined with `--verify`. Observer-only live tapes permit exact replay only; replay never modifies the evidence.
 
