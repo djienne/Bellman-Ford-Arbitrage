@@ -52,8 +52,9 @@ services:
     container_name: bellman-archive-ro
     entrypoint: [python, /archive_ro.py]
     cpus: 1
-    mem_limit: 2g
-    # As for the hub: without these, pyarrow and glibc keep freed memory (killed at 1 GiB after 7 min).
+    mem_limit: 1g
+    # As for the hub, so pyarrow and glibc return freed memory: 40-64 MiB measured with these,
+    # 159 MiB after 2 minutes without.
     environment:
       MALLOC_ARENA_MAX: "2"
       ARROW_DEFAULT_MEMORY_POOL: system
