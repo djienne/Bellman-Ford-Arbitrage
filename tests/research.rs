@@ -2972,16 +2972,18 @@ fn model12_skips_an_entry_whose_bailout_would_lose_too_much() {
 fn model12_cleans_up_a_later_leg_repriced_far_below_plan() {
     // 2026-11-21: leg 3 sold HYPE at 55.10, 0.4 s after leg 2 bought it at 58.69, into a hole
     // in the HYPE/USDT0 book, and lost 631 bps while HYPE/USDC still bid 58.86. Here the
-    // leg-2 bid falls 6% after entry while A/USDC still bids 9.99.
-    for (model, lost) in [(11, "5"), (12, "0.1")] {
+    // leg-2 bid falls 6% after entry while A/USDC still bids 9.99. With the bid unchanged,
+    // model 12 must send every leg and complete the route.
+    for (model, leg2_bid, change) in [(11, "1.9", "-5"), (12, "1.9", "-0.1"), (12, "2.02", "1")] {
         let mut e = entered(config(), model, 1);
-        step(&mut e, 800_000_000, l2(1, "1.9", "2.021", 2));
+        step(&mut e, 800_000_000, l2(1, leg2_bid, "2.021", 2));
         let ev = settle(&mut e);
         let moved = |v: &&Value| v["type"] == "order_rejected" && v["data"]["reason"] == "planned_price_moved";
-        assert_eq!(ev.iter().any(|v| moved(&v)), model == 12, "model {model}");
+        assert_eq!(ev.iter().any(|v| moved(&v)), model == 12 && leg2_bid == "1.9", "model {model} {leg2_bid}");
         let a = &e.accounts[0];
         assert!(a.attempt.is_none() && a.paused.is_none());
-        assert_eq!(Decimal::from(10000) - a.balances[&e.universe.usdc], dec(lost).unwrap(), "model {model}");
+        assert_eq!((a.completed, a.failed), if leg2_bid == "2.02" { (1, 0) } else { (0, 1) });
+        assert_eq!(a.balances[&e.universe.usdc] - Decimal::from(10000), dec(change).unwrap(), "model {model} {leg2_bid}");
     }
 }
 
