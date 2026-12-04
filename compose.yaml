@@ -44,6 +44,22 @@ services:
     environment:
       CARGO_TARGET_DIR: /build
     command: [cargo, test, --release, --locked]
+  # Replays read recorded frames from here, never from the live hub: all three hub spool
+  # incidents fell inside a replay served by the hub itself (DOCS/VALIDATION.md, 2026-12-04).
+  archive:
+    image: hyperliquid-data-hub:local
+    profiles: [tools]
+    container_name: bellman-archive-ro
+    entrypoint: [python, /archive_ro.py]
+    cpus: 1
+    mem_limit: 1g
+    networks: [market-data]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    volumes:
+      - ../HYPERLIQUID_DATA/data/hub/events:/data/events:ro
+      - ./tools/archive_ro.py:/archive_ro.py:ro
 volumes:
   cargo-registry:
   cargo-target:

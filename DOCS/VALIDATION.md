@@ -2,6 +2,48 @@
 
 Chronological evidence, 28–30 September 2026. Each section's counts, quotas, paths and source hashes describe that dated run. The initial public tests were paper-only; the later [bounded live tests](#bounded-mainnet-spot-execution-30-september-2026) and [residual cleanup retest](#residual-sizing-and-immediate-real-cleanup-30-september-2026) used real orders. None establishes profitable live arbitrage. Current operating instructions are in the [README](../README.md).
 
+## Paper model 12: bounded bail-out — 4 December 2026
+
+**Model 11 deployment (same day).** Model 11 had been built on 29 November but never started. It went live at 16:39:25 UTC: the model-10 run `run-1796367158634080638` stopped cleanly (`recording_complete`), and `run-1796402365521429875` resumed it with format 12, epoch `model10-2026-11-25`, the same balances (10027.72 / 10003.07 / 10012.72 USDC) and no pause. An 851 s hub-resent book arrived on its first connection and was aged out, the case model 11 exists for.
+
+**Why model 12.** Every `reserved` and `attempt_ended` event of the ten runs since 2026-11-07 was read from the journals: 982 attempts, 551 completed, 431 cleaned up. Cleanup normally costs little (median −3.6 bps, 5th percentile −33 bps), and completed attempts land within 11 bps of their estimate (99th percentile 2.6 bps). Ten attempts lost more than 55 bps, −84.99 USDC together, and they fall in two groups.
+
+| Group | Attempts | USDC | What happened |
+|---|---|---|---|
+| Cleanup dump on a thin market | 3 | −37.89 | `107S>152B>244S>207B` twice on 2026-11-30 (bought `@152` at 1.74, partial fill, cleanup sold at 0.41: −7164 bps each) and `166S>213B>212S` once (bought at 9.90, cleanup sold at 9.12). |
+| Later leg re-priced far below plan | 7 | −47.10 | A forward sell, on `@207` in five cases and `@255` in one, was re-priced to the book at submission and filled in full: HYPE 58.69 → 55.10 (twice, 132 s apart, 2026-11-21) and 77.25 → 75.00 (twice, 2026-11-08) while HYPE/USDC had not moved; three smaller ones lost 18–70 bps against the previous leg. The next leg then failed `planned_funding_shortfall`, and the cleanup that followed cost almost nothing. |
+
+In the second group the plan or the submission was usually priced from a `bbo` top a fraction of a millisecond old; why `@207` showed such bids is not established.
+
+**Changes.** One config key, `max_bailout_loss_bps` (default 100), bounds both paths. Format 13; models ≤ 11 are untouched.
+- **Entry (`quantity::bailout_loss_bps`, gated in `engine.rs`):** the plan's orders are executed on the decision-time books; after each leg but the last, the holdings are valued at the direct T/USDC top bid net of the fee. The worst shortfall against the stake, in bps, is recorded on `reserved`. Above the bound the entry is skipped. A holding with no fresh bid, or below one lot, counts as worthless.
+- **Later legs (`paper.rs`, `continue_model5`):** a re-priced limit further than the bound from the planned limit raises `planned_price_moved`; the existing `order_rejected` → cleanup path then sells the holding direct. A held leg (model 10) is checked each time it is re-priced.
+- Counterfactual replays also print `reserved` and `order_rejected`.
+
+**Why 100 bps.** It sits far from both sides of what was measured: ordinary cleanups and ordinary plan-to-fill drift are below 35 bps, and the entries it is meant to stop measured 9423 bps (`@152`) and showed 290–610 bps price gaps (the four large re-priced legs). It was not tuned further; two replayed decisions are a sanity check, not a distribution.
+
+**Checks.**
+
+| Check | Result |
+|---|---|
+| Release suite | 71 research, 6 unit, 1 allocation test pass (25 unit with `--features live`). New: on a 5 / 10 book model 11 enters and model 12 does not, and a 9.99 / 10 book is entered with `bailout_loss_bps == 10`; when the leg-2 bid falls 6% after entry, model 11 sells into it and loses 5 USDC of 100, model 12 rejects the leg and cleanup loses 0.1. |
+| Counterfactual replay of `run-1795965571396657334` (the 2026-11-30 tape), entry bound switched off, first candidate build | Two decisions on the tape: `107S>150B>255B` with a bail-out loss of 5.7 bps, and `107S>152B>244S>207B` with 9423 bps, which then lost 17.91–19.11 USDC per account as it did live. |
+| Resume rehearsal, final image, copy of the live pointer, manifest and status, 120 s with the feed flowing | Format 13, model 12, epoch `model10-2026-11-25`, 9911 books, 1 connection, 0 invalid, balances and counts identical, unpaused, clean `final.json`. |
+| `replay --verify` of the model-10 run `run-1796367158634080638` on the final image | PENDING |
+| `replay --verify` of the rehearsal run | PENDING |
+| Counterfactual replay of the 2026-11-30 tape on the final image, bound on | PENDING |
+| Counterfactual replay of the first 15 h of `run-1794089064854142999` (the 2026-11-08 re-priced legs), bound on | PENDING |
+
+**Replays no longer go through the live hub.** At 17:03:19 UTC, 12 minutes into the first replay above, the hub wrote one 50 ms batch on top of an earlier one in its spool file; it could not archive the file, refused both feeds at 17:04:00, and the screener received no book until the hub was repaired and restarted at 18:38:53 (95 minutes; the paper accounts were idle and unchanged). The two earlier hub spool incidents (2026-11-21 23:51 and 2026-11-29 13:15 UTC) also fall inside long replays, judging by commit times. Each `/events` request makes the hub read its active spool file; whether that is the cause is not established. Replays are now served by `tools/archive_ro.py`: the hub's own `replay_partition` in a separate process that mounts only the archived `events/` tree, read-only. The repair record is in `HYPERLIQUID_DATA/data/hub/repairs/2026-12-04-spool-torn-record/`. None of the 40 lost hub frames was referenced by the live run, so it stays verifiable.
+
+**Limits.**
+- The entry bound holds at decision time only and looks at the top bid only. Cleanup itself is unchanged: if the direct bid collapses after entry, cleanup still sells into it.
+- The later-leg guard compares limits; it does not compare what cleanup would fetch instead. After a rejection the holding is sold direct at the then-current bid.
+- Thin-market routes are now skipped whether they would have won or lost. Routes through `@152`, `@244`, `@212` or `@213` made 19 attempts: 11 completed for +35.08 USDC and 8 cleaned up for −39.01. Their bail-out figures were not journaled, so how many of the wins the bound removes is unknown.
+- Three of the seven re-priced losses (−9.33 USDC) were 18–70 bps below the previous leg; some would pass a 100 bps bound.
+- The deploy is fix-forward only: the model-11 build rejects format 13.
+- The compose healthcheck stayed "healthy" through the 95 minutes without a book; it watches the minute summary, pauses and stuck attempts, not the feed.
+
 ## Review fixes, paper model 11 — 29 November 2026
 
 Two GPT-6.2-Astra reviews (commit `2e47671` and the whole project) were checked against the code; real findings are fixed here. The dry-run epoch `model10-2026-11-25` continues: no new epoch, accounts carried over.
