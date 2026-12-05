@@ -60,6 +60,8 @@ REMOTE = "/root/bellman"
 # working directory and writes runs/live there, and the paper unit may run a different build.
 LIVE_REMOTE = "/root/bellman-live"
 UNIT_NAME = "bellman-paper"
+# Change EPOCH whenever a TOKYO_* value below changes: the bot refuses to start a known epoch on
+# another timing profile.
 EPOCH = "tokyo-measured-2026-12"
 # The Tokyo accounts use timing measured on this server, not the built-in 100/250/500 ms grid
 # (DOCS/VALIDATION.md, 2026-12-05). All in ms.
@@ -72,7 +74,7 @@ TOKYO_ARRIVAL_MS = [650, 700, 750]
 # Confirmation: send -> fill evidence in hand, the same 76 orders, tail included (XEMM waits on a
 # REST fills listing that can lag by seconds; this bot also has the account stream, so the tail
 # may overstate). The engine needs every value above the slowest arrival, so `config` lifts the
-# 36 values under 751 to 751; the median, 757, is unchanged.
+# 35 values under 751 to 751; the median, 757, is unchanged.
 TOKYO_CONFIRMATION_MS = [
     704, 1032, 759, 867, 722, 844, 664, 670, 705, 723, 757, 801, 821, 874, 1135, 829, 705, 726, 1581,
     688, 1523, 2632, 719, 957, 749, 663, 648, 1042, 747, 712, 755, 735, 655, 687, 629, 784, 970, 660,
