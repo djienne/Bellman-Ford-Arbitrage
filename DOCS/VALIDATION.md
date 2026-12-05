@@ -2,6 +2,41 @@
 
 Chronological evidence, 28–30 September 2026. Each section's counts, quotas, paths and source hashes describe that dated run. The initial public tests were paper-only; the later [bounded live tests](#bounded-mainnet-spot-execution-30-september-2026) and [residual cleanup retest](#residual-sizing-and-immediate-real-cleanup-30-september-2026) used real orders. None establishes profitable live arbitrage. Current operating instructions are in the [README](../README.md).
 
+## Real-order guards and the Tokyo VPS — 5 December 2026
+
+Goal: run the bot on the Tokyo VPS as XEMM does, paper first, and prepare real orders. Result: the real-order code is prepared and tested without an order; **nothing runs on the VPS**, because the address it would share is nearly full.
+
+**Gates before touching the VPS.**
+
+| Gate | Result |
+|---|---|
+| Binary fits the server | Pass. The `bellman-arb` binary inside the validated image needs glibc ≤ 2.34 (`objdump -T`); the VPS has 2.35. Nothing has to compile there. |
+| Hyperliquid's per-IP budget (10 WebSocket connections, 1000 subscriptions, 30 new connections a minute) | **Fail.** XEMM's seven units hold 7 connections (live 1, three Hyperliquid dry runs 1 each, recorder 2, screener 1; counted from every `connect_async` in its two crates) and about 150 subscriptions, at most 613. The rule set beforehand was 6 or fewer, leaving room for XEMM's own reconnects: its loops send no close frame when a link dies, so a dropped socket may still count while its replacement connects. This bot needs 1 for paper and 1 more for a live session. |
+| A separate address on the same server | Not available for free: `api.hyperliquid.xyz` has no IPv6 address (`getent ahostsv6` returns only mapped IPv4; `curl -6` fails), though the server has IPv6. |
+
+So the bot needs its own small server or a second IPv4 address. `vps.py` refuses any host that runs `xemm-*` units; that refusal was exercised against the real server (`deploy`, `live check`, `live creds` all exit before changing anything). `vps.py` has not deployed anywhere yet.
+
+**The key this project held was XEMM's.** `hyperliquid.env` here and XEMM's were identical (same wallet, same private key; compared by hash), and XEMM's live bot trades with it on the VPS. Hyperliquid tracks order nonces per signing key, so a session here would have collided with real orders. The old "XEMM inactive" proof read Docker on this PC only and is removed. Real orders now need a dedicated subaccount and API wallet in `hyperliquid.tokyo.env`; the old file is kept as `hyperliquid.shared-with-xemm.env`, and `vps.py live creds` refuses a file with XEMM's wallet or key (checked: old file refused, a new subaccount with XEMM's key refused, a different wallet and key accepted).
+
+**Changes to real orders** (`src/live.rs`, shared helpers in `src/quantity.rs`):
+- **Entry bound.** `quantity::live_plan` records `bailout_loss_bps`; an entry above `max_bailout_loss_bps` is skipped in every mode. Sub-lot remainders are valued at the bid on this path. Measured on the test books: with them counted as lost, as paper does, an ordinary 50 USDC `USDC → HYPE → USDT0 → USDC` plan scores about 190 bps, because the fee is charged in HYPE and leaves the holding just under a lot multiple; every small real entry would be blocked. Valued at the bid the same plan is inside the bound, and a collapsed HYPE/USDC bid scores above 5000 bps.
+- **Later legs.** `prepare_planned` re-priced a sell to the current book with no reference to its plan; only buys were capped at the planned limit. Both now go through `quantity::price_moved`, the comparison paper model 12 uses; a rejected leg is journaled (`order_rejected`, `planned_price_moved`) and unwinds.
+- **Cleanup during a reconnect.** The cleanup loop failed at once when the account stream was not acknowledged, about 6 s after any reconnect, ending the session with inventory held. It now waits inside its 120 s deadline.
+
+**Checks.**
+
+| Check | Result |
+|---|---|
+| Release suite, default build | 6 unit, 1 allocation, 71 research pass. |
+| Release suite, `--features live` | 27 unit (two new) and 71 research pass. New: `live_plan_rejects_thin_exit`; `prepare_planned_rejects_sell_repriced_past_bound` (a sell 8 bps under plan is sent, one 6% under is not). |
+| Paper unchanged: counterfactual replay of the 2026-11-30 tape under model 12, new build against the validated build | All 9 journaled events identical (three `reserved` at 5.698 bps, three `planned_funding_shortfall`, three cleanups at −0.57981122). The new replay was cut at tape hour 7 when the fleet was stopped again and took the archive container with it, so the later `@152` skip was not re-observed; the unit test covers it. |
+
+**Limits.**
+- No real order has met the new guards. The first real session is their first execution.
+- The paper service on this PC still runs the previous build (`a70d2c678f4b`); its behaviour is the same, its source hash is not.
+- The Tokyo timing gain is a hypothesis. From this PC an order took about 1 s to be acknowledged; the VPS measures 14 ms HTTPS to Hyperliquid, but an order reply returns only after the exchange commits it. The planned bounded real test from Tokyo is what measures it.
+- The send-time age check and several momentary faults still end a real session as blocked instead of skipping one attempt; `live run` stays bounded to 30 minutes.
+
 ## Paper model 12: bounded bail-out — 4 December 2026
 
 **Model 11 deployment (same day).** Model 11 had been built on 29 November but never started. It went live at 16:39:25 UTC: the model-10 run `run-1796367158634080638` stopped cleanly (`recording_complete`), and `run-1796402365521429875` resumed it with format 12, epoch `model10-2026-11-25`, the same balances (10027.72 / 10003.07 / 10012.72 USDC) and no pause. An 851 s hub-resent book arrived on its first connection and was aged out, the case model 11 exists for.
