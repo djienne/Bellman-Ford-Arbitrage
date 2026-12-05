@@ -4,17 +4,35 @@ Chronological evidence, 28–30 September 2026. Each section's counts, quotas, p
 
 ## Real-order guards and the Tokyo VPS — 5 December 2026
 
-Goal: run the bot on the Tokyo VPS as XEMM does, paper first, and prepare real orders. Result: the real-order code is prepared and tested without an order; **nothing runs on the VPS**, because the address it would share is nearly full.
+Goal: run the bot on the Tokyo VPS as XEMM does, paper first, and prepare real orders. Result: the real-order code is prepared and tested without an order. The paper bot runs on the VPS since 05:54 UTC, on XEMM's address, after the user accepted 8 of Hyperliquid's 10 connections for the paper bot only; a real-order session there is still refused.
 
 **Gates before touching the VPS.**
 
 | Gate | Result |
 |---|---|
 | Binary fits the server | Pass. The `bellman-arb` binary inside the validated image needs glibc ≤ 2.34 (`objdump -T`); the VPS has 2.35. Nothing has to compile there. |
-| Hyperliquid's per-IP budget (10 WebSocket connections, 1000 subscriptions, 30 new connections a minute) | **Fail.** XEMM's seven units hold 7 connections (live 1, three Hyperliquid dry runs 1 each, recorder 2, screener 1; counted from every `connect_async` in its two crates) and about 150 subscriptions, at most 613. The rule set beforehand was 6 or fewer, leaving room for XEMM's own reconnects: its loops send no close frame when a link dies, so a dropped socket may still count while its replacement connects. This bot needs 1 for paper and 1 more for a live session. |
+| Hyperliquid's per-IP budget (10 WebSocket connections, 1000 subscriptions, 30 new connections a minute) | **Fail against my rule; relaxed by the user for paper.** XEMM's seven units hold 7 connections (live 1, three Hyperliquid dry runs 1 each, recorder 2, screener 1; counted from every `connect_async` in its two crates) and about 150 subscriptions, at most 613. The rule set beforehand was 6 or fewer, leaving room for XEMM's own reconnects: its loops send no close frame when a link dies, so a dropped socket may still count while its replacement connects. This bot needs 1 for paper and 1 more for a live session. |
 | A separate address on the same server | Not available for free: `api.hyperliquid.xyz` has no IPv6 address (`getent ahostsv6` returns only mapped IPv4; `curl -6` fails), though the server has IPv6. |
 
-So the bot needs its own small server or a second IPv4 address. `vps.py` refuses any host that runs `xemm-*` units; that refusal was exercised against the real server (`deploy`, `live check`, `live creds` all exit before changing anything). `vps.py` has not deployed anywhere yet.
+I stopped there and gave the user three options: another server, a second IPv4 address, or accepting the shared address for the paper bot. They chose the third ("run it as dry run from the vps"). `vps.py deploy` no longer refuses a host with `xemm-*` units; every `vps.py live` action still does (checked after the change: `live check` exits before connecting), because a real-order session would be a ninth connection.
+
+**Paper deploy, first hour (05:54:30 to 06:55:04 UTC).** Image `bellman-hyperliquid:model12` (`a70d2c678f4b`), unit `bellman-paper`, epoch `tokyo-2026-12`, run `run-1796450070350704323`. The unit has a start limit (5 starts in 10 minutes) so a crash loop cannot keep opening connections.
+
+| Measured | Before the deploy | First hour |
+|---|---|---|
+| Bot's established connections to port 443 (`ss`, 13 polls) | none | 1 at every poll |
+| Books accepted / invalid | | 294,630 (81 a second; the PC run averages 86) / 0 |
+| Bot memory, CPU | | 8 to 13 MB of the 256 MB allowed; 37 s of CPU in 61 minutes |
+| Server load, memory available | 0.26, 532 MB | 0.10 to 0.44, 510 to 556 MB |
+| XEMM units active, restarts | 7, 0 | 7, 0 |
+| XEMM Hyperliquid warning lines | 24 h: 46 "server closed the stream" and 19 "reset by peer", every one recovered before the 5 s repeat, no rate-limit rejection; 8 in the 65 minutes before | 0 |
+| Recording | | 192 MB raw, 20.1 MB once compressed: 0.48 GB a day |
+| Positive episodes, entries | | 8, none (quiet market: the PC accounts made one entry each between about 01:15 and 06:53) |
+
+- **Disk.** A 3-day run is about 1.45 GB compressed; the bot's running total also carries up to two uncompressed hourly segments (about 0.4 GB), so it stays under the 3 GiB cap. Free disk went from 9225 MB to 9193 MB.
+- **Restart, pull, replay.** `systemctl restart` at 06:55:04 logged `Run saved` and a clean deactivation; `run-1796453704917463921` continued epoch `tokyo-2026-12`. `vps.py pull` copied the finished run's 5 files, matched their SHA-256 and deleted the server's copy. `replay --verify` of that run on this PC: "verified through sequence 367562, the terminal checkpoint", on the deployed build and on the build with the real-order guards, with byte-identical reports. The run holds no trade, so this shows that a Tokyo recording replays and that the new build reproduces a quiet hour; it does not exercise the trade paths.
+- **Daily pull.** Scheduled task "Bellman Tokyo pull", 04:30 UTC, ran once by hand with result 0.
+- **Rule if it goes wrong.** An XEMM unit restart, a rate-limit rejection, or a Hyperliquid book missing for 5 s or more in XEMM's journal: `systemctl disable --now bellman-paper`. The one-hour monitor applied this automatically; nothing applies it now.
 
 **The key this project held was XEMM's.** `hyperliquid.env` here and XEMM's were identical (same wallet, same private key; compared by hash), and XEMM's live bot trades with it on the VPS. Hyperliquid tracks order nonces per signing key, so a session here would have collided with real orders. The old "XEMM inactive" proof read Docker on this PC only and is removed. Real orders now need a dedicated subaccount and API wallet in `hyperliquid.tokyo.env`; the old file is kept as `hyperliquid.shared-with-xemm.env`, and `vps.py live creds` refuses a file with XEMM's wallet or key (checked: old file refused, a new subaccount with XEMM's key refused, a different wallet and key accepted).
 
@@ -33,6 +51,8 @@ So the bot needs its own small server or a second IPv4 address. `vps.py` refuses
 
 **Limits.**
 - No real order has met the new guards. The first real session is their first execution.
+- One hour on the shared address shows no harm in normal running. The case the 8-of-10 worry is about, a network drop that makes all eight sockets reconnect at once, did not occur and is untested.
+- The Tokyo accounts use the built-in 100 / 250 / 500 ms delays, which nothing has measured from Tokyo, and have not traded yet. They are a separate experiment from the PC accounts.
 - The paper service on this PC still runs the previous build (`a70d2c678f4b`); its behaviour is the same, its source hash is not.
 - The Tokyo timing gain is a hypothesis. From this PC an order took about 1 s to be acknowledged; the VPS measures 14 ms HTTPS to Hyperliquid, but an order reply returns only after the exchange commits it. The planned bounded real test from Tokyo is what measures it.
 - The send-time age check and several momentary faults still end a real session as blocked instead of skipping one attempt; `live run` stays bounded to 30 minutes.
