@@ -173,7 +173,14 @@ Review coverage after 24 hours, and accumulate at least seven **healthy** record
 
 `vps.py` deploys the paper bot to a Linux server as a systemd unit and brings its recordings home (`deploy`, `status`, `logs`, `pull`, `live ...`; see its header). The binary is taken from the image built and tested here; nothing compiles on the server. Without `HL_PUBLIC_WS` the bot connects to Hyperliquid directly and records raw frames, so those runs replay with no archive.
 
-**Not deployed yet (2026-12-05).** Hyperliquid allows one IP 10 WebSocket connections; XEMM's units on the existing Tokyo server hold 7, and this bot needs 1 for paper plus 1 for a live session. `vps.py` refuses a host that runs XEMM units. The bot needs its own small server or address: set `BELLMAN_HOST=user@ip` in `freqtrade\VPSps.env`, then `python vps.py deploy`. See [validation](DOCS/VALIDATION.md#real-order-guards-and-the-tokyo-vps--5-december-2026).
+**Running since 2026-12-05 05:54 UTC** on XEMM's Tokyo server as `bellman-paper`: the validated model-12 build (`python vps.py deploy bellman-hyperliquid:model12`), fresh paper accounts under epoch `tokyo-2026-12`, the built-in 100 / 250 / 500 ms delays, no credentials. The PC service keeps running; the two are separate experiments with separate accounts.
+
+- **Shared address.** Hyperliquid allows one IP 10 WebSocket connections. XEMM's units hold 7 and this bot 1, so 8 of 10; the user accepted that for the paper bot only. A real-order session would make 9: every `vps.py live` action still refuses that host and needs `BELLMAN_HOST=user@ip` (another server or address) in `freqtrade/VPS/vps.env`.
+- **If XEMM's Hyperliquid reconnects start failing** (its journal normally shows about two "server closed the stream" lines an hour, each recovered at once): `systemctl disable --now bellman-paper`.
+- **Disk.** Recordings on the server are capped at 3 GiB and the unit restarts itself every 3 days. The scheduled task "Bellman Tokyo pull" runs `python vps.py pull` daily: closed files are copied to `runs-tokyo/`, checked by SHA-256, and finished runs are then deleted from the server. `runs-tokyo/` is kept under 30 GB, oldest first.
+- **Daily look:** `python vps.py status`, or `python check.py` in `freqtrade/VPS`.
+
+See [validation](DOCS/VALIDATION.md#real-order-guards-and-the-tokyo-vps--5-december-2026).
 
 ## Layout
 

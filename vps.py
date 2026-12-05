@@ -1,7 +1,7 @@
 """Run the paper bot on the Tokyo VPS (next to XEMM) and bring its recordings home.
 
-  python vps.py deploy [IMAGE]   # upload the binary of a built image (default bellman-hyperliquid:local)
-                                 # and config.toml, (re)start bellman-paper
+  python vps.py deploy IMAGE     # upload the binary of a built image (name a fixed tag such as
+                                 # bellman-hyperliquid:model12) and config.toml, (re)start bellman-paper
   python vps.py status           # unit, memory, disk, the newest minute summary
   python vps.py logs [N]         # last N journal lines (default 50)
   python vps.py pull [--dry-run] # copy closed recordings to runs-tokyo/, verify, delete the VPS's
@@ -21,10 +21,11 @@ records raw frames: its runs replay without any archive.
 
 Hyperliquid limits one IP to 10 WebSocket connections, 1000 subscriptions and 30 new connections
 a minute. XEMM's seven units hold 7 of the 10 on its server (counted from its code, 2026-12-05),
-and a dropped socket may still count while its replacement connects. The paper unit needs 1 and a
-live session 1 more, so this bot does NOT go on XEMM's address: `deploy` and `live` refuse a host
-that runs xemm units. It needs its own server or its own address (BELLMAN_HOST in vps.env);
-Hyperliquid's API has no IPv6 address, so the server's IPv6 does not help. DOCS/VALIDATION.md.
+and a dropped socket may still count while its replacement connects. The paper unit adds 1 (8 of
+10): the user accepted that on 2026-12-05, for the paper bot only. A live session would make 9,
+which nobody accepted, so every `live` action still refuses a host that runs xemm units; real
+orders need another server or address (BELLMAN_HOST in vps.env). Hyperliquid's API has no IPv6
+address, so the server's IPv6 does not help. DOCS/VALIDATION.md.
 
 Disk: the VPS has ~9 GB free and XEMM's collectors stop below 4 GB. The uploaded config caps the
 recordings at VPS_CAP_BYTES (the bot stops itself there and deletes nothing). The cap is a running
@@ -67,6 +68,9 @@ UNIT = f"""[Unit]
 Description=Bellman-Ford Hyperliquid spot screener, paper accounts (no credentials)
 After=network-online.target
 Wants=network-online.target
+# A bot that dies at start must not open a connection every 30 s on the live XEMM bot's address.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 WorkingDirectory={REMOTE}
@@ -147,7 +151,7 @@ def starts(dest=REMOTE):
 
 
 def own_address():
-    """Fail closed: never add Hyperliquid connections to the address the live XEMM bot uses.
+    """Real orders fail closed: no ninth Hyperliquid connection on the address the live XEMM bot uses.
     ponytail: a second address on XEMM's server would need this check to look at the source
     address the unit binds, not at the host; today the only supported answer is another host."""
     units = ssh("systemctl list-unit-files 'xemm-*' --no-legend | wc -l", capture=True).stdout.strip()
@@ -156,7 +160,6 @@ def own_address():
 
 
 def deploy(image):
-    own_address()
     exe, hashes = binary(image)
     text, n = re.subn(r"(?m)^record_limit_bytes\s*=.*$", f"record_limit_bytes = {VPS_CAP_BYTES}", (ROOT / "config.toml").read_text())
     assert n == 1, "config.toml: record_limit_bytes not found"
@@ -296,7 +299,8 @@ def live(args):
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "deploy":
-        deploy(sys.argv[2] if len(sys.argv) > 2 else "bellman-hyperliquid:local")
+        # No default: `docker compose build` moves :local, and the VPS must run a build that was validated.
+        deploy(sys.argv[2]) if len(sys.argv) > 2 else sys.exit("deploy needs an image tag, e.g. bellman-hyperliquid:model12")
     elif cmd == "status":
         ssh("python3 -", stdin=STATUS.encode())
     elif cmd == "logs":
