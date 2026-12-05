@@ -34,10 +34,9 @@ the run before it for its whole life: `pull` can only delete a run after it has 
 therefore restarts itself cleanly every day (RuntimeMaxSec): at 0.48 GB a day (measured
 2026-12-05) a run's total peaks near 1.5 GB of the 3 GiB, where 3-day runs would hit the cap in
 their third day.
-ponytail: with no pull for 3 days (this PC off) the finished runs add up to the cap and the bot
-blocks itself: it writes runs/RECORDING_LIMIT_REACHED and refuses to start. Then `pull`, delete
-that marker on the VPS, `systemctl reset-failed bellman-paper && systemctl start bellman-paper`.
-If that happens more than once, let `pull` do those steps.
+With no pull for about 3 days (this PC off) the finished runs add up to the cap and the bot blocks
+itself: it writes runs/RECORDING_LIMIT_REACHED and waits. The next `pull` copies and deletes the
+finished runs, removes that marker and restarts the unit, which continues the same paper accounts.
 """
 import hashlib
 import io
@@ -61,7 +60,28 @@ REMOTE = "/root/bellman"
 # working directory and writes runs/live there, and the paper unit may run a different build.
 LIVE_REMOTE = "/root/bellman-live"
 UNIT_NAME = "bellman-paper"
-EPOCH = "tokyo-2026-12"
+EPOCH = "tokyo-measured-2026-12"
+# The Tokyo accounts use timing measured on this server, not the built-in 100/250/500 ms grid
+# (DOCS/VALIDATION.md, 2026-12-05). All in ms.
+# Arrival, in the bot's receipt-time frame: an order is matched 526 ms after it is sent (p10 473,
+# p90 601: 76 real Hyperliquid IOCs of the live XEMM bot on this server, 2026-11-11 to 12-05;
+# 15 spot IOCs from the PC on 2026-09-30 agree once its longer route is taken off), and the book
+# that shows a block reaches this server 175 (bbo) to 199 (l2Book) ms after it. 526 + 187 = 713;
+# the accounts bracket that by 50 ms.
+TOKYO_ARRIVAL_MS = [650, 700, 750]
+# Confirmation: send -> fill evidence in hand, the same 76 orders, tail included (XEMM waits on a
+# REST fills listing that can lag by seconds; this bot also has the account stream, so the tail
+# may overstate). The engine needs every value above the slowest arrival, so `config` lifts the
+# 36 values under 751 to 751; the median, 757, is unchanged.
+TOKYO_CONFIRMATION_MS = [
+    704, 1032, 759, 867, 722, 844, 664, 670, 705, 723, 757, 801, 821, 874, 1135, 829, 705, 726, 1581,
+    688, 1523, 2632, 719, 957, 749, 663, 648, 1042, 747, 712, 755, 735, 655, 687, 629, 784, 970, 660,
+    846, 683, 20135, 675, 823, 817, 1030, 666, 828, 3231, 773, 797, 854, 733, 764, 1022, 741, 801, 1064,
+    698, 742, 756, 1099, 719, 719, 701, 786, 717, 696, 806, 790, 744, 803, 749, 689, 755, 764, 8199,
+]
+# Account check before an entry: openOrders, userFillsByTime and spotClearinghouseState in
+# sequence on one kept-alive connection, timed from this server on 2026-12-05 (an empty account).
+TOKYO_ENTRY_CHECK_MS = [38, 33, 34, 35, 39, 38, 39, 41]
 VPS_CAP_BYTES = 3 * 2**30
 LOCAL = ROOT / "runs-tokyo"
 # ~0.5 GB/day expected (October's direct-feed runs): about two months. Oldest runs go first.
@@ -166,11 +186,20 @@ def own_address():
         sys.exit(f"refused: this host runs {units} xemm units, which hold 7 of Hyperliquid's 10 connections per IP")
 
 
+def config():
+    """config.toml as the VPS runs it: the smaller recording cap and the measured Tokyo timing."""
+    text, n = re.subn(r"(?m)^record_limit_bytes\s*=.*$", f"record_limit_bytes = {VPS_CAP_BYTES}", (ROOT / "config.toml").read_text())
+    text, m = re.subn(r"(?m)^latency_ms\s*=.*$", f"latency_ms = {TOKYO_ARRIVAL_MS} # arrival only, measured (vps.py)", text)
+    assert n == 1 and m == 1, "config.toml: record_limit_bytes or latency_ms not found"
+    floor = max(TOKYO_ARRIVAL_MS) + 1
+    return "\n".join([text.rstrip(), "", "[local_timing]", 'session = "tokyo-xemm-hl-ioc-20261111-20261205"',
+                      f"confirmation_ms = {[max(v, floor) for v in TOKYO_CONFIRMATION_MS]}",
+                      f"entry_check_ms = {TOKYO_ENTRY_CHECK_MS}", "surviving_depth_pct = 100", ""])
+
+
 def deploy(image):
     exe, hashes = binary(image)
-    text, n = re.subn(r"(?m)^record_limit_bytes\s*=.*$", f"record_limit_bytes = {VPS_CAP_BYTES}", (ROOT / "config.toml").read_text())
-    assert n == 1, "config.toml: record_limit_bytes not found"
-    upload({"bellman-arb.new": (exe, 0o755), "SOURCE_SHA256": (hashes, 0o644), "config.toml": (text.encode(), 0o644)})
+    upload({"bellman-arb.new": (exe, 0o755), "SOURCE_SHA256": (hashes, 0o644), "config.toml": (config().encode(), 0o644)})
     starts()
     ssh(f"cat > /etc/systemd/system/{UNIT_NAME}.service <<'EOF'\n{UNIT}EOF\n"
         f"systemctl daemon-reload && systemctl enable -q {UNIT_NAME} && systemctl restart {UNIT_NAME}"
@@ -249,7 +278,10 @@ def pull(dry_run):
         total -= size[p]
     print(f"  local copy: {total / 1e9:.2f} GB (cap {LOCAL_CAP_BYTES / 1e9:.0f} GB)", flush=True)
     if not dry_run:
-        ssh("echo \"  VPS: $(df -m --output=avail / | tail -1 | tr -d ' ') MB free\"")
+        # The bot blocked itself at its cap: the finished runs are home and gone, so let it record again.
+        ssh(f"cd {runs} && if [ -e RECORDING_LIMIT_REACHED ]; then rm -f RECORDING_LIMIT_REACHED blocked.json"
+            f" && systemctl reset-failed {UNIT_NAME}; systemctl restart {UNIT_NAME} && echo '  the bot was blocked at its recording cap: restarted'; fi;"
+            " echo \"  VPS: $(df -m --output=avail / | tail -1 | tr -d ' ') MB free\"")
 
 
 def fields(path):

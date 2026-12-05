@@ -50,6 +50,25 @@ I stopped there and gave the user three options: another server, a second IPv4 a
 - **What the monitor did.** At 08:48:46 it saw the 130 s gap and stopped the bot at 08:48:47 (`Run saved`, clean), six minutes after XEMM's last warning: the stop protected nothing. The bot was restarted at 08:53:08 (`run-1796460788819906952`, same epoch), 4 min 21 s down, and the rule was corrected as above.
 
 
+**Measured timing for the Tokyo accounts (from 10:41 UTC).** The first Tokyo accounts used the built-in 100 / 250 / 500 ms delays. Measured from real orders, those were optimistic: Hyperliquid matches an order about half a second after it is sent, from Tokyo as from this PC.
+
+| Quantity | Measured | From |
+|---|---|---|
+| Order sent to matched (the fill's block time) | Tokyo: median 526 ms, p10 473, p90 601 (n = 76, 2026-11-11 to 12-05); 519 over all 229 since 2026-10-27 | Real Hyperliquid perp IOCs of the live XEMM bot on the same server (`executions_CASHCAT-LH.jsonl`) |
+| Same, from this PC | 605 to 817 ms, median 685 (n = 15) | This project's spot IOCs of 2026-09-30 (`runs/live/spot-*`); the longer route accounts for the 160 ms |
+| Reply after the block | This PC: 320 to 431 ms, median 347 | Same journals |
+| Book frame after its block | Tokyo: `bbo` median 175 ms, `l2Book` 199, p90 about 250 (2,845 frames, one minute) | The Tokyo recording, `receipt_utc_ns` against the frame's `time` |
+| Sent to fill evidence in hand | Tokyo: median 757 ms, p10 670, p90 1099, four values over 2 s, max 20.1 s (n = 76) | XEMM, which waits for the REST fills listing |
+| Account check before an entry (three queries in sequence) | Tokyo: 33 to 41 ms (n = 8, an empty account); this PC 908 and 967 | Timed from the server on one kept-alive connection |
+
+- **Arrival in the engine's frame.** The engine runs on receipt time, so the book it holds at "arrival" must be the one that shows the matching block: 526 ms to match plus about 187 ms for that book to reach the server, 713 ms. The two terms compare the server clock with the exchange clock in opposite directions, so the unknown skew cancels in the sum. Spot (this PC) and perp (Tokyo) agree once the route is taken off, which answers the worry that XEMM's orders are perps.
+- **Profile, no code change.** `vps.py` writes it into the uploaded `config.toml`: arrival accounts 650 / 700 / 750 ms, the 76 measured confirmations (the engine needs each above the slowest arrival, so 36 values under 751 are lifted to 751; the median stays 757), the eight measured account checks, 100% surviving depth, as on this PC. New epoch `tokyo-measured-2026-12`, fresh accounts. Confirmed in the run's manifest and in `status.json`; `quote_age_ms` and `depth_age_ms` stay 1000, the value real orders check at send.
+- **The same recording at the measured arrival.** The Tokyo run of 08:53 to 10:22 (89 minutes, the first with trades) ended at +3.07, +0.33 and +1.56 USDC on its 100 / 250 / 500 ms accounts (6/0, 4/2, 5/1 completed/cleaned). Replayed at 650 / 700 / 750 ms (confirmation at twice the arrival, slower than measured): +1.66, +1.66 and +1.55, each 5 completed and 1 cleaned. With the book-age limit at 1500 ms instead of 1000 the entries are the same, so the rule that skips an entry whose book would be stale on arrival did not bite here. Six attempts an account say nothing about profit.
+- **Restart keeps the accounts.** At 10:22 a plain restart carried the three balances, their sub-lot tokens and the counters over unchanged; the first restart test had no trade to restore.
+- **Regression evidence closed.** `replay --verify` of that traded run: "verified through sequence 525766, the terminal checkpoint" on the deployed build and on the build with the real-order guards, byte-identical reports (15 completed attempts, 3 cleaned). This replaces the nine-event comparison above.
+- **Fee.** The config's 7 bps is the account's recorded spot taker rate (`userSpotCrossRate` 0.0007 in the September preflight), no discount.
+- **Disk.** `vps.py pull` now also clears a recording-cap block: tested with a hand-made marker, it copied and deleted the finished run, removed the marker and restarted the unit on the same epoch. XEMM's two build trees on the server (0.87 GB) were deleted, since nothing compiles there any more; 9.86 GB free.
+
 **The key this project held was XEMM's.** `hyperliquid.env` here and XEMM's were identical (same wallet, same private key; compared by hash), and XEMM's live bot trades with it on the VPS. Hyperliquid tracks order nonces per signing key, so a session here would have collided with real orders. The old "XEMM inactive" proof read Docker on this PC only and is removed. Real orders now need a dedicated subaccount and API wallet in `hyperliquid.tokyo.env`; the old file is kept as `hyperliquid.shared-with-xemm.env`, and `vps.py live creds` refuses a file with XEMM's wallet or key (checked: old file refused, a new subaccount with XEMM's key refused, a different wallet and key accepted).
 
 **Changes to real orders** (`src/live.rs`, shared helpers in `src/quantity.rs`):
@@ -68,7 +87,9 @@ I stopped there and gave the user three options: another server, a second IPv4 a
 **Limits.**
 - No real order has met the new guards. The first real session is their first execution.
 - Three hours on the shared address and one exchange outage show no harm. One mass reconnect is one sample: it began with the exchange answering 502, which may not exercise the per-IP limit the way a network drop on the server would.
-- The Tokyo accounts use the built-in 100 / 250 / 500 ms delays, which nothing has measured from Tokyo, and have not traded yet. They are a separate experiment from the PC accounts.
+- The Tokyo timing is measured, with these gaps: the matching delay comes from perp orders of another bot (this PC's 15 spot orders agree); the book lag from one minute of frames; the confirmation tail from a bot that has no account stream, so it may overstate; and 36 confirmations are lifted to 751 ms. A real spot order from Tokyo would settle each.
+- **The accounts on this PC still assume 100 / 250 / 500 ms arrival, while matching alone took 605 to 817 ms from here.** In its receipt-time frame the PC's arrival is about 1 s, so its paper profits are earned under optimistic timing. Left unchanged: a new profile there needs a new epoch and is its own decision.
+- Paper entries are 25 to 1000 USDC on 10,000 USDC accounts; the planned real sessions are 25 to 50 USDC. Sub-lot rounding weighs more at that size.
 - The paper service on this PC still runs the previous build (`a70d2c678f4b`); its behaviour is the same, its source hash is not.
 - The Tokyo timing gain is a hypothesis. From this PC an order took about 1 s to be acknowledged; the VPS measures 14 ms HTTPS to Hyperliquid, but an order reply returns only after the exchange commits it. The planned bounded real test from Tokyo is what measures it.
 - The send-time age check and several momentary faults still end a real session as blocked instead of skipping one attempt; `live run` stays bounded to 30 minutes.
