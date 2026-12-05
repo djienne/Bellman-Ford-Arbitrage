@@ -49,6 +49,9 @@ ENV = dict(l.split("=", 1) for l in (ROOT.parent / "VPS" / "vps.env").read_text(
 HOST = ENV.get("BELLMAN_HOST") or ENV["TOKYO_HOST"]
 KEY = Path(ENV.get("BELLMAN_KEY") or ENV.get("TOKYO_KEY") or Path.home() / ".ssh" / "id_rsa")
 REMOTE = "/root/bellman"
+# Real-order sessions get their own directory: live.rs reads SOURCE_SHA256 and config.toml from the
+# working directory and writes runs/live there, and the paper unit may run a different build.
+LIVE_REMOTE = "/root/bellman-live"
 UNIT_NAME = "bellman-paper"
 EPOCH = "tokyo-2026-12"
 VPS_CAP_BYTES = 3 * 2**30
@@ -127,20 +130,20 @@ def binary(image):
     return (out / "bellman-arb").read_bytes(), (out / "SOURCE_SHA256").read_bytes()
 
 
-def upload(files):
-    """files: {name: (bytes, mode)}, extracted into REMOTE."""
+def upload(files, dest=REMOTE):
+    """files: {name: (bytes, mode)}, extracted into dest."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for name, (data, mode) in files.items():
             info = tarfile.TarInfo(name)
             info.size, info.mode, info.mtime = len(data), mode, int(time.time())
             tar.addfile(info, io.BytesIO(data))
-    ssh(f"umask 077 && mkdir -p {REMOTE}/runs && tar -x --no-same-owner -C {REMOTE}", stdin=buf.getvalue())
+    ssh(f"umask 077 && mkdir -p {dest}/runs && tar -x --no-same-owner -C {dest}", stdin=buf.getvalue())
 
 
-def starts(name):
+def starts(dest=REMOTE):
     """The uploaded binary loads on this host (wrong glibc fails here), then replaces the old one."""
-    ssh(f"cd {REMOTE} && timeout 20 ./{name}.new help 2>&1 | grep -q 'commands:' && mv {name}.new {name}")
+    ssh(f"cd {dest} && timeout 20 ./bellman-arb.new help 2>&1 | grep -q 'commands:' && mv bellman-arb.new bellman-arb")
 
 
 def own_address():
@@ -158,7 +161,7 @@ def deploy(image):
     text, n = re.subn(r"(?m)^record_limit_bytes\s*=.*$", f"record_limit_bytes = {VPS_CAP_BYTES}", (ROOT / "config.toml").read_text())
     assert n == 1, "config.toml: record_limit_bytes not found"
     upload({"bellman-arb.new": (exe, 0o755), "SOURCE_SHA256": (hashes, 0o644), "config.toml": (text.encode(), 0o644)})
-    starts("bellman-arb")
+    starts()
     ssh(f"cat > /etc/systemd/system/{UNIT_NAME}.service <<'EOF'\n{UNIT}EOF\n"
         f"systemctl daemon-reload && systemctl enable -q {UNIT_NAME} && systemctl restart {UNIT_NAME}"
         f" && sleep 5 && systemctl --no-pager status {UNIT_NAME} | head -6")
@@ -249,44 +252,45 @@ def live(args):
     connection must not kill a session that holds inventory (the binary does not handle SIGHUP, and a
     closed stdout would panic it)."""
     action, rest = (args[0] if args else "status"), args[1:]
-    creds = f"--credentials {REMOTE}/hyperliquid.env"
+    creds = f"--credentials {LIVE_REMOTE}/hyperliquid.env"
     if action not in ("logs", "pull", "status"):
         own_address()
     if action == "build":
         # Its own tag: `docker compose build` would put the live build under :local.
         subprocess.run(["docker", "build", "--build-arg", "FEATURES=live", "-t", "bellman-hyperliquid:live", str(ROOT)], check=True)
         exe, hashes = binary("bellman-hyperliquid:live")
-        upload({"bellman-arb-live.new": (exe, 0o755), "SOURCE_SHA256.live": (hashes, 0o644)})
-        starts("bellman-arb-live")
-        ssh(f"ls -l {REMOTE}/bellman-arb-live")
+        upload({"bellman-arb.new": (exe, 0o755), "SOURCE_SHA256": (hashes, 0o644),
+                "config.toml": ((ROOT / "config.toml").read_bytes(), 0o644)}, LIVE_REMOTE)
+        starts(LIVE_REMOTE)
+        ssh(f"ls -l {LIVE_REMOTE}")
     elif action == "creds":
         # XEMM's live bot trades with its key on this very VPS, and Hyperliquid numbers orders
         # per key: a session sharing it would collide with real money. Fail closed.
         new, xemm = fields(LIVE_CREDS), fields(XEMM_CREDS)
         if any(new.get(k) == xemm.get(k) for k in ("wallet_address", "private_key")):
             sys.exit("refused: hyperliquid.tokyo.env holds XEMM's wallet or key; create a dedicated subaccount and API wallet")
-        upload({"hyperliquid.env": (LIVE_CREDS.read_bytes(), 0o600)})
-        ssh(f"chmod 600 {REMOTE}/hyperliquid.env && ls -l {REMOTE}/hyperliquid.env")
+        upload({"hyperliquid.env": (LIVE_CREDS.read_bytes(), 0o600)}, LIVE_REMOTE)
+        ssh(f"chmod 600 {LIVE_REMOTE}/hyperliquid.env && ls -l {LIVE_REMOTE}/hyperliquid.env")
     elif action in ("check", "reconcile"):
-        ssh(f"cd {REMOTE} && ./bellman-arb-live live {action} {creds} " + " ".join(shlex.quote(a) for a in rest))
+        ssh(f"cd {LIVE_REMOTE} && ./bellman-arb live {action} {creds} " + " ".join(shlex.quote(a) for a in rest))
     elif action in ("validate", "cleanup", "run"):
         if "--allow-real-orders" not in rest:
             sys.exit("real orders: pass --allow-real-orders, with the user's go for this session")
-        cmd = f"{REMOTE}/bellman-arb-live live {action} {creds} " + " ".join(shlex.quote(a) for a in rest)
-        got = subprocess.run(["ssh", *OPTS, HOST, f"systemd-run --unit {LIVE_UNIT} --collect --wait -p WorkingDirectory={REMOTE}"
+        cmd = f"{LIVE_REMOTE}/bellman-arb live {action} {creds} " + " ".join(shlex.quote(a) for a in rest)
+        got = subprocess.run(["ssh", *OPTS, HOST, f"systemd-run --unit {LIVE_UNIT} --collect --wait -p WorkingDirectory={LIVE_REMOTE}"
                               f" -p TimeoutStopSec=300 {cmd}"])
         ssh(f"journalctl -u {LIVE_UNIT} --no-pager -n 400 -o cat | tail -n 400")
         sys.exit(got.returncode)
     elif action == "logs":
         ssh(f"journalctl -u {LIVE_UNIT} --no-pager -n 400 -o cat")
     elif action == "pull":
-        data = subprocess.run(["ssh", *OPTS, HOST, f"cd {REMOTE}/runs && tar -cz --exclude='*.lock' live"], check=True, capture_output=True).stdout
+        data = subprocess.run(["ssh", *OPTS, HOST, f"cd {LIVE_REMOTE}/runs && tar -cz --exclude='*.lock' live"], check=True, capture_output=True).stdout
         with tarfile.open(fileobj=io.BytesIO(data)) as tar:
             members = [m for m in tar.getmembers() if (m.isfile() or m.isdir()) and not m.name.startswith("/") and ".." not in m.name.split("/")]
             tar.extractall(LOCAL, members=members)
         print(f"{sum(m.isfile() for m in members)} files copied to {LOCAL / 'live'}")
     else:
-        ssh(f"systemctl --no-pager status {LIVE_UNIT} 2>&1 | head -5; ls -l {REMOTE}; true")
+        ssh(f"systemctl --no-pager status {LIVE_UNIT} 2>&1 | head -5; ls -l {LIVE_REMOTE}; true")
 
 
 def main():
