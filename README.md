@@ -177,7 +177,7 @@ Review coverage after 24 hours, and accumulate at least seven **healthy** record
 
 - **Shared address.** Hyperliquid allows one IP 10 WebSocket connections. XEMM's units hold 7 and this bot 1, so 8 of 10; the user accepted that for the paper bot only. A real-order session would make 9: every `vps.py live` action still refuses that host and needs `BELLMAN_HOST=user@ip` (another server or address) in `freqtrade/VPS/vps.env`.
 - **If XEMM's Hyperliquid reconnects start failing** (its journal normally shows about two "server closed the stream" lines an hour, each recovered at once): `systemctl disable --now bellman-paper`.
-- **Disk.** Recordings on the server are capped at 3 GiB and the unit restarts itself every 3 days. The scheduled task "Bellman Tokyo pull" runs `python vps.py pull` daily: closed files are copied to `runs-tokyo/`, checked by SHA-256, and finished runs are then deleted from the server. `runs-tokyo/` is kept under 30 GB, oldest first.
+- **Disk.** Recordings on the server are capped at 3 GiB and the unit restarts itself every day (the cap is a running total that only a restart recomputes). If the pull does not run for 3 days the bot blocks itself at the cap; the recovery steps are in the `vps.py` header. The scheduled task "Bellman Tokyo pull" runs `python vps.py pull` daily: closed files are copied to `runs-tokyo/`, checked by SHA-256, and finished runs are then deleted from the server. `runs-tokyo/` is kept under 30 GB, oldest first.
 - **Daily look:** `python vps.py status`, or `python check.py` in `freqtrade/VPS`.
 
 See [validation](DOCS/VALIDATION.md#real-order-guards-and-the-tokyo-vps--5-december-2026).

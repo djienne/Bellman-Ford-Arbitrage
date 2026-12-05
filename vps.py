@@ -29,8 +29,15 @@ address, so the server's IPv6 does not help. DOCS/VALIDATION.md.
 
 Disk: the VPS has ~9 GB free and XEMM's collectors stop below 4 GB. The uploaded config caps the
 recordings at VPS_CAP_BYTES (the bot stops itself there and deletes nothing). The cap is a running
-total that only a restart recomputes, so the unit restarts itself cleanly every 3 days
-(RuntimeMaxSec), and `pull` deletes a finished run from the VPS once its copy here is verified.
+total that only a restart recomputes, from everything under runs/, so a run carries the bytes of
+the run before it for its whole life: `pull` can only delete a run after it has finished. The unit
+therefore restarts itself cleanly every day (RuntimeMaxSec): at 0.48 GB a day (measured
+2026-12-05) a run's total peaks near 1.5 GB of the 3 GiB, where 3-day runs would hit the cap in
+their third day.
+ponytail: with no pull for 3 days (this PC off) the finished runs add up to the cap and the bot
+blocks itself: it writes runs/RECORDING_LIMIT_REACHED and refuses to start. Then `pull`, delete
+that marker on the VPS, `systemctl reset-failed bellman-paper && systemctl start bellman-paper`.
+If that happens more than once, let `pull` do those steps.
 """
 import hashlib
 import io
@@ -78,7 +85,7 @@ ExecStart={REMOTE}/bellman-arb run --new-paper-epoch {EPOCH}
 Restart=always
 RestartSec=30
 TimeoutStopSec=30
-RuntimeMaxSec=3d
+RuntimeMaxSec=1d
 MemoryMax=256M
 Nice=10
 CPUWeight=20
