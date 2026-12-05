@@ -32,7 +32,23 @@ I stopped there and gave the user three options: another server, a second IPv4 a
 - **Disk.** The unit was deployed to restart every 3 days. That would have hit the 3 GiB cap: the running total starts from everything under `runs/`, so a run carries the run before it (about 1.45 GB compressed plus up to 0.19 GB for its last, uncompressed segment), then adds 20.1 MB an hour and about 0.4 GB for two uncompressed hourly segments, reaching 3.22 GB near hour 59 of 72. Found by reading `Journal::open` after the deploy, before it could happen. The unit now restarts daily (`RuntimeMaxSec=1d`, unit file replaced and reloaded without a restart): about 0.67 GB carried plus 0.87 GB of its own, 1.5 GB. Three days without a pull still reach the cap, and the bot then blocks itself until the marker is removed. Free disk went from 9225 MB to 9193 MB.
 - **Restart, pull, replay.** `systemctl restart` at 06:55:04 logged `Run saved` and a clean deactivation; `run-1796453704917463921` continued epoch `tokyo-2026-12`. `vps.py pull` copied the finished run's 5 files, matched their SHA-256 and deleted the server's copy. `replay --verify` of that run on this PC: "verified through sequence 367562, the terminal checkpoint", on the deployed build and on the build with the real-order guards, with byte-identical reports. The run holds no trade, so this shows that a Tokyo recording replays and that the new build reproduces a quiet hour; it does not exercise the trade paths.
 - **Daily pull.** Scheduled task "Bellman Tokyo pull", 04:30 UTC, ran once by hand with result 0.
-- **Rule if it goes wrong.** An XEMM unit restart, a rate-limit rejection, or a Hyperliquid book missing for 5 s or more in XEMM's journal: `systemctl disable --now bellman-paper`. A monitor on this PC applied it automatically for the first hour and applies it for six more; after that nothing does.
+- **Rule if it goes wrong.** `systemctl disable --now bellman-paper` on an XEMM unit restart, a rate-limit rejection, or a Hyperliquid book missing for 5 s or more in XEMM's journal while Hyperliquid itself is reachable (no 5xx, stall or timeout lines in the same minutes, and this bot connected). The first version lacked that last condition and stopped the bot for an exchange outage; see below. A monitor on this PC applies the rule while its session lives; otherwise nothing does.
+
+**Hyperliquid outage at 08:39 UTC: the first mass reconnect at 8 connections.** All eight sockets on the address dropped together, which is the case the 8-of-10 worry is about.
+
+| Time (UTC) | Tokyo address | This PC (another address) |
+|---|---|---|
+| 08:39:36 to 08:39:38 | All seven XEMM Hyperliquid sockets and the bot's reset without a closing handshake | Hub lost both feeds at 08:39:37 and 08:39:38 |
+| 08:39:38 to 08:41:10 | `502 Bad Gateway` on every WebSocket connect, 502 and 503 on REST | Hub got `502` at 08:40:03; the bot's books stopped |
+| 08:40:55 to 08:41:18 | Connects stall instead (screener, XEMM live, the bot's `deadline has elapsed`) | |
+| Books back | XEMM live about 08:41:50 (130 s gap), the bot about 08:41:55; two XEMM dry runs at 08:42:37 and 08:42:47 | Bot about 08:41:36 |
+
+- **Cause.** The exchange. The same failure reached another address at the same second, and every failure line on the Tokyo address is a 5xx, a TLS handshake failure, a connect stall or a timeout; none is a rate-limit rejection. Nobody here has seen what Hyperliquid returns for an eleventh connection, so the absence of `429` alone would prove little; the PC cross-check is the stronger clue.
+- **The two late dry runs.** Their relay's `connect_async` has no deadline and its backoff doubles (`dryrun/feed.rs`); it logged nothing between its last 502 at 08:41:03 and the books returning, the seconds in which the programs that do have a deadline logged stalls. No refused or closed connection appears while the bot already had its feed.
+- **Before the bot.** XEMM's journal holds Hyperliquid 5xx lines on each of 1 to 4 December (17 to 43 a day) and a 70 s book gap on 3 December.
+- **The bot's share.** 7 failed connects in 100 s (its 1, 2, 4 ... 30 s backoff) of about 108 from the address.
+- **What the monitor did.** At 08:48:46 it saw the 130 s gap and stopped the bot at 08:48:47 (`Run saved`, clean), six minutes after XEMM's last warning: the stop protected nothing. The bot was restarted at 08:53:08 (`run-1796460788819906952`, same epoch), 4 min 21 s down, and the rule was corrected as above.
+
 
 **The key this project held was XEMM's.** `hyperliquid.env` here and XEMM's were identical (same wallet, same private key; compared by hash), and XEMM's live bot trades with it on the VPS. Hyperliquid tracks order nonces per signing key, so a session here would have collided with real orders. The old "XEMM inactive" proof read Docker on this PC only and is removed. Real orders now need a dedicated subaccount and API wallet in `hyperliquid.tokyo.env`; the old file is kept as `hyperliquid.shared-with-xemm.env`, and `vps.py live creds` refuses a file with XEMM's wallet or key (checked: old file refused, a new subaccount with XEMM's key refused, a different wallet and key accepted).
 
@@ -51,7 +67,7 @@ I stopped there and gave the user three options: another server, a second IPv4 a
 
 **Limits.**
 - No real order has met the new guards. The first real session is their first execution.
-- One hour on the shared address shows no harm in normal running. The case the 8-of-10 worry is about, a network drop that makes all eight sockets reconnect at once, did not occur and is untested.
+- Three hours on the shared address and one exchange outage show no harm. One mass reconnect is one sample: it began with the exchange answering 502, which may not exercise the per-IP limit the way a network drop on the server would.
 - The Tokyo accounts use the built-in 100 / 250 / 500 ms delays, which nothing has measured from Tokyo, and have not traded yet. They are a separate experiment from the PC accounts.
 - The paper service on this PC still runs the previous build (`a70d2c678f4b`); its behaviour is the same, its source hash is not.
 - The Tokyo timing gain is a hypothesis. From this PC an order took about 1 s to be acknowledged; the VPS measures 14 ms HTTPS to Hyperliquid, but an order reply returns only after the exchange commits it. The planned bounded real test from Tokyo is what measures it.
