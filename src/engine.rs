@@ -582,7 +582,7 @@ impl Engine {
                                 // Cleanup itself is unchanged and sells at whatever bid it finds.
                                 if self.model_version >= 12 {
                                     p.bailout_loss_bps = Some(quantity::bailout_loss_bps(
-                                        &p, &self.books, &self.universe, &self.config, self.now, &a.shadow,
+                                        &p, &self.books, &self.universe, &self.config, self.now, Some(&a.shadow), false,
                                     ));
                                 }
                                 if p.bailout_loss_bps.is_none_or(|b| b <= self.config.max_bailout_loss_bps) {

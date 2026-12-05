@@ -1,0 +1,317 @@
+"""Run the paper bot on the Tokyo VPS (next to XEMM) and bring its recordings home.
+
+  python vps.py deploy [IMAGE]   # upload the binary of a built image (default bellman-hyperliquid:local)
+                                 # and config.toml, (re)start bellman-paper
+  python vps.py status           # unit, memory, disk, the newest minute summary
+  python vps.py logs [N]         # last N journal lines (default 50)
+  python vps.py pull [--dry-run] # copy closed recordings to runs-tokyo/, verify, delete the VPS's
+                                 # finished runs, keep the local copy under LOCAL_CAP_BYTES
+  python vps.py live build       # build the live-feature image and upload its binary (no credentials)
+  python vps.py live creds       # upload hyperliquid.tokyo.env (mode 600); refuses XEMM's key
+  python vps.py live check       # read-only: balances, open orders, fee, routes
+  python vps.py live reconcile --session ID     # read-only
+  python vps.py live validate|cleanup|run ...   # REAL ORDERS: needs --allow-real-orders and the
+                                                # user's go for that session
+  python vps.py live logs | live pull           # the session's journal; copy runs/live home
+
+Nothing is compiled on the VPS: its one CPU carries a live XEMM bot. The binary comes out of the
+image built and tested on this PC (it needs glibc <= 2.34; the VPS has 2.35, checked 2026-12-05).
+The paper unit has no credentials and no HL_PUBLIC_WS, so it connects to Hyperliquid directly and
+records raw frames: its runs replay without any archive.
+
+Hyperliquid limits one IP to 10 WebSocket connections, 1000 subscriptions and 30 new connections
+a minute. XEMM's seven units hold 7 of the 10 on its server (counted from its code, 2026-12-05),
+and a dropped socket may still count while its replacement connects. The paper unit needs 1 and a
+live session 1 more, so this bot does NOT go on XEMM's address: `deploy` and `live` refuse a host
+that runs xemm units. It needs its own server or its own address (BELLMAN_HOST in vps.env);
+Hyperliquid's API has no IPv6 address, so the server's IPv6 does not help. DOCS/VALIDATION.md.
+
+Disk: the VPS has ~9 GB free and XEMM's collectors stop below 4 GB. The uploaded config caps the
+recordings at VPS_CAP_BYTES (the bot stops itself there and deletes nothing). The cap is a running
+total that only a restart recomputes, so the unit restarts itself cleanly every 3 days
+(RuntimeMaxSec), and `pull` deletes a finished run from the VPS once its copy here is verified.
+"""
+import hashlib
+import io
+import json
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+# The address stays out of git: freqtrade/VPS/vps.env holds TOKYO_HOST=user@ip (shared with check.py).
+ENV = dict(l.split("=", 1) for l in (ROOT.parent / "VPS" / "vps.env").read_text().split() if "=" in l)
+# BELLMAN_HOST: this bot's own server or address, once it has one. TOKYO_HOST is XEMM's server.
+HOST = ENV.get("BELLMAN_HOST") or ENV["TOKYO_HOST"]
+KEY = Path(ENV.get("BELLMAN_KEY") or ENV.get("TOKYO_KEY") or Path.home() / ".ssh" / "id_rsa")
+REMOTE = "/root/bellman"
+UNIT_NAME = "bellman-paper"
+EPOCH = "tokyo-2026-12"
+VPS_CAP_BYTES = 3 * 2**30
+LOCAL = ROOT / "runs-tokyo"
+# ~0.5 GB/day expected (October's direct-feed runs): about two months. Oldest runs go first.
+LOCAL_CAP_BYTES = 30e9
+XEMM_CREDS = ROOT.parent / "XEMM" / "CROSS_EXCHANGE_MARKET_MAKING_LIGHTER_ASTER" / "LIGHTER_ASTER_BOT" / "hyperliquid.env"
+LIVE_CREDS = ROOT / "hyperliquid.tokyo.env"
+LIVE_UNIT = "bellman-live"
+
+# Below every XEMM unit: its timing is real money. Reusing the epoch ID restores the accounts.
+UNIT = f"""[Unit]
+Description=Bellman-Ford Hyperliquid spot screener, paper accounts (no credentials)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory={REMOTE}
+ExecStart={REMOTE}/bellman-arb run --new-paper-epoch {EPOCH}
+Restart=always
+RestartSec=30
+TimeoutStopSec=30
+RuntimeMaxSec=3d
+MemoryMax=256M
+Nice=10
+CPUWeight=20
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+STATUS = r'''
+import json, os, shutil, subprocess, time
+def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout.strip()
+root = "/root/bellman/runs"
+mem = sh("systemctl show bellman-paper -p MemoryCurrent --value")
+print("unit:", sh("systemctl is-active bellman-paper"), "| since", sh("systemctl show bellman-paper -p ActiveEnterTimestamp --value"),
+      "| memory MB:", int(mem) // 2**20 if mem.isdigit() else mem, "| restarts:", sh("systemctl show bellman-paper -p NRestarts --value"))
+used = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(root) for f in fs)
+print("disk free GB: %.1f | runs/ GB: %.2f | load: %s" % (shutil.disk_usage("/").free / 1e9, used / 1e9, sh("cut -d' ' -f1-3 /proc/loadavg")))
+for flag in ("RECORDING_LIMIT_REACHED", "blocked.json"):
+    if os.path.exists(os.path.join(root, flag)): print("FLAG:", flag, open(os.path.join(root, flag)).read()[:200])
+try:
+    run = json.load(open(os.path.join(root, "current.json")))
+    path = os.path.join(root, run, "status.json")
+    s = json.load(open(path))
+    print(run, "| summary age s:", int(time.time() - os.path.getmtime(path)), "| model", s.get("model_version"), "| epoch", s.get("paper_epoch"),
+          "| books", s.get("accepted_books"), "| connections", s.get("connections"), "| markets", s.get("markets_subscribed"),
+          "| invalid", s.get("invalid"), "| recorded GB: %.2f" % (s.get("recording_total_bytes", 0) / 1e9))
+    for a in s["accounts"]:
+        print("  %4s ms  USDC %s  completed %s  failed %s  paused %s" % (a["latency_ms"], a["balances"]["0"], a["completed"], a["failed"], a["paused"]))
+except Exception as e:
+    print("no summary yet:", e)
+'''
+
+# A dead route fails in ~1 min instead of hanging; stalls of tens of seconds are ridden out.
+OPTS = ["-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+
+
+def ssh(cmd, stdin=None, capture=False):
+    return subprocess.run(["ssh", *OPTS, HOST, cmd], input=stdin, check=True, capture_output=capture, text=capture)
+
+
+def binary(image):
+    """The release binary and its source hashes, out of a locally built image."""
+    out = ROOT / "tmp" / "vps"
+    out.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["docker", "rm", "-f", "bellman-extract"], capture_output=True)
+    subprocess.run(["docker", "create", "--name", "bellman-extract", image], check=True, capture_output=True)
+    try:
+        for src in ("/usr/local/bin/bellman-arb", "/app/SOURCE_SHA256"):
+            subprocess.run(["docker", "cp", f"bellman-extract:{src}", str(out / Path(src).name)], check=True, capture_output=True)
+    finally:
+        subprocess.run(["docker", "rm", "bellman-extract"], capture_output=True)
+    return (out / "bellman-arb").read_bytes(), (out / "SOURCE_SHA256").read_bytes()
+
+
+def upload(files):
+    """files: {name: (bytes, mode)}, extracted into REMOTE."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, (data, mode) in files.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(data), mode, int(time.time())
+            tar.addfile(info, io.BytesIO(data))
+    ssh(f"umask 077 && mkdir -p {REMOTE}/runs && tar -x --no-same-owner -C {REMOTE}", stdin=buf.getvalue())
+
+
+def starts(name):
+    """The uploaded binary loads on this host (wrong glibc fails here), then replaces the old one."""
+    ssh(f"cd {REMOTE} && timeout 20 ./{name}.new help 2>&1 | grep -q 'commands:' && mv {name}.new {name}")
+
+
+def own_address():
+    """Fail closed: never add Hyperliquid connections to the address the live XEMM bot uses.
+    ponytail: a second address on XEMM's server would need this check to look at the source
+    address the unit binds, not at the host; today the only supported answer is another host."""
+    units = ssh("systemctl list-unit-files 'xemm-*' --no-legend | wc -l", capture=True).stdout.strip()
+    if units != "0":
+        sys.exit(f"refused: this host runs {units} xemm units, which hold 7 of Hyperliquid's 10 connections per IP")
+
+
+def deploy(image):
+    own_address()
+    exe, hashes = binary(image)
+    text, n = re.subn(r"(?m)^record_limit_bytes\s*=.*$", f"record_limit_bytes = {VPS_CAP_BYTES}", (ROOT / "config.toml").read_text())
+    assert n == 1, "config.toml: record_limit_bytes not found"
+    upload({"bellman-arb.new": (exe, 0o755), "SOURCE_SHA256": (hashes, 0o644), "config.toml": (text.encode(), 0o644)})
+    starts("bellman-arb")
+    ssh(f"cat > /etc/systemd/system/{UNIT_NAME}.service <<'EOF'\n{UNIT}EOF\n"
+        f"systemctl daemon-reload && systemctl enable -q {UNIT_NAME} && systemctl restart {UNIT_NAME}"
+        f" && sleep 5 && systemctl --no-pager status {UNIT_NAME} | head -6")
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def pull(dry_run):
+    """Copies every closed file not here yet (a finished run's files, and the current run's
+    compressed segments), checks its SHA-256 against the VPS's, then deletes the VPS's finished
+    runs that are complete here. File by file at ~2 MB/s, like XEMM's pull."""
+    print(time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()), "pull", "--dry-run" if dry_run else "", flush=True)
+    runs = f"{REMOTE}/runs"
+    listing = ssh(f"cd {runs} && cat current.json && echo && find . -path ./live -prune -o -type f -printf '%s %P\\n'", capture=True).stdout.splitlines()
+    current = json.loads(listing[0])
+    sizes = {rel: int(size) for size, rel in (l.split(" ", 1) for l in listing[1:] if l)}
+    sizes = {rel: s for rel, s in sizes.items() if re.match(r"run-\d+/[\w.-]+$", rel)}
+    closed = sorted(rel for rel in sizes if not rel.startswith(current + "/") or rel.endswith(".jsonl.zst"))
+    LOCAL.mkdir(exist_ok=True)
+    manifest_path = LOCAL / "pulled.json"
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+    todo = [rel for rel in closed if manifest.get(rel, {}).get("size") != sizes[rel]]
+    remote = {}
+    for i in range(0, 0 if dry_run else len(todo), 200):
+        out = ssh(f"cd {runs} && nice sha256sum " + " ".join(shlex.quote(r) for r in todo[i:i + 200]), capture=True).stdout
+        remote.update({rel: digest for digest, rel in (l.split("  ", 1) for l in out.splitlines())})
+    copied = failed = 0
+    for rel in todo:
+        if dry_run:
+            print(f"  would copy {rel} ({sizes[rel] / 1e6:.1f} MB)")
+            continue
+        local = LOCAL / rel
+        local.parent.mkdir(parents=True, exist_ok=True)
+        part = local.with_name(local.name + ".part")
+        # A relative target: scp would read a drive letter (C:) as a host name.
+        got = subprocess.run(["scp", "-q", "-l", "16000", *OPTS, f"{HOST}:{runs}/{rel}", part.name], cwd=part.parent)
+        if got.returncode != 0 or sha256(part) != remote[rel]:
+            part.unlink(missing_ok=True)
+            failed += 1
+            print(f"  FAILED {rel}: copy or checksum; the next pull retries it")
+            continue
+        part.replace(local)
+        copied += 1
+        manifest[rel] = {"size": sizes[rel], "sha256": remote[rel]}
+        manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True))
+    here = lambda rel: manifest.get(rel, {}).get("size") == sizes[rel] and (LOCAL / rel).is_file() and (LOCAL / rel).stat().st_size == sizes[rel]
+    finished = sorted({rel.split("/")[0] for rel in sizes} - {current})
+    done = [run for run in finished if all(here(rel) for rel in sizes if rel.startswith(run + "/"))]
+    for run in done:
+        print(f"  {'would delete' if dry_run else 'delete'} VPS {run}")
+    if done and not dry_run:
+        ssh(f"cd {runs} && rm -rf -- " + " ".join(done))
+    print(f"  {len(sizes)} files on the VPS, {len(closed)} closed, {len(todo)} to copy"
+          f"{'' if dry_run else f' ({copied} copied, {failed} failed)'}, {len(done)} finished runs complete here", flush=True)
+    # Only runs the VPS no longer has: one it still holds would be copied again.
+    local_runs = sorted(p for p in LOCAL.glob("run-*") if p.is_dir())
+    size = {p: sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) for p in local_runs}
+    total = sum(size.values())
+    for p in local_runs:
+        if total <= LOCAL_CAP_BYTES:
+            break
+        if p.name == current or (p.name in finished and p.name not in done):
+            continue
+        print(f"  {'would delete' if dry_run else 'delete'} local {p.name} ({size[p] / 1e6:.0f} MB)")
+        if not dry_run:
+            for f in sorted(p.rglob("*"), reverse=True):
+                f.unlink() if f.is_file() else f.rmdir()
+            p.rmdir()
+        total -= size[p]
+    print(f"  local copy: {total / 1e9:.2f} GB (cap {LOCAL_CAP_BYTES / 1e9:.0f} GB)", flush=True)
+    if not dry_run:
+        ssh("echo \"  VPS: $(df -m --output=avail / | tail -1 | tr -d ' ') MB free\"")
+
+
+def fields(path):
+    return {k.strip(): v.strip().strip("'\"").lower() for k, v in
+            (l.split("=", 1) for l in path.read_text().splitlines() if "=" in l and not l.lstrip().startswith("#"))}
+
+
+def live(args):
+    """Real-order sessions run as a transient unit, output to the journal: a dropped ssh
+    connection must not kill a session that holds inventory (the binary does not handle SIGHUP, and a
+    closed stdout would panic it)."""
+    action, rest = (args[0] if args else "status"), args[1:]
+    creds = f"--credentials {REMOTE}/hyperliquid.env"
+    if action not in ("logs", "pull", "status"):
+        own_address()
+    if action == "build":
+        # Its own tag: `docker compose build` would put the live build under :local.
+        subprocess.run(["docker", "build", "--build-arg", "FEATURES=live", "-t", "bellman-hyperliquid:live", str(ROOT)], check=True)
+        exe, hashes = binary("bellman-hyperliquid:live")
+        upload({"bellman-arb-live.new": (exe, 0o755), "SOURCE_SHA256.live": (hashes, 0o644)})
+        starts("bellman-arb-live")
+        ssh(f"ls -l {REMOTE}/bellman-arb-live")
+    elif action == "creds":
+        # XEMM's live bot trades with its key on this very VPS, and Hyperliquid numbers orders
+        # per key: a session sharing it would collide with real money. Fail closed.
+        new, xemm = fields(LIVE_CREDS), fields(XEMM_CREDS)
+        if any(new.get(k) == xemm.get(k) for k in ("wallet_address", "private_key")):
+            sys.exit("refused: hyperliquid.tokyo.env holds XEMM's wallet or key; create a dedicated subaccount and API wallet")
+        upload({"hyperliquid.env": (LIVE_CREDS.read_bytes(), 0o600)})
+        ssh(f"chmod 600 {REMOTE}/hyperliquid.env && ls -l {REMOTE}/hyperliquid.env")
+    elif action in ("check", "reconcile"):
+        ssh(f"cd {REMOTE} && ./bellman-arb-live live {action} {creds} " + " ".join(shlex.quote(a) for a in rest))
+    elif action in ("validate", "cleanup", "run"):
+        if "--allow-real-orders" not in rest:
+            sys.exit("real orders: pass --allow-real-orders, with the user's go for this session")
+        cmd = f"{REMOTE}/bellman-arb-live live {action} {creds} " + " ".join(shlex.quote(a) for a in rest)
+        got = subprocess.run(["ssh", *OPTS, HOST, f"systemd-run --unit {LIVE_UNIT} --collect --wait -p WorkingDirectory={REMOTE}"
+                              f" -p TimeoutStopSec=300 {cmd}"])
+        ssh(f"journalctl -u {LIVE_UNIT} --no-pager -n 400 -o cat | tail -n 400")
+        sys.exit(got.returncode)
+    elif action == "logs":
+        ssh(f"journalctl -u {LIVE_UNIT} --no-pager -n 400 -o cat")
+    elif action == "pull":
+        data = subprocess.run(["ssh", *OPTS, HOST, f"cd {REMOTE}/runs && tar -cz --exclude='*.lock' live"], check=True, capture_output=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            members = [m for m in tar.getmembers() if (m.isfile() or m.isdir()) and not m.name.startswith("/") and ".." not in m.name.split("/")]
+            tar.extractall(LOCAL, members=members)
+        print(f"{sum(m.isfile() for m in members)} files copied to {LOCAL / 'live'}")
+    else:
+        ssh(f"systemctl --no-pager status {LIVE_UNIT} 2>&1 | head -5; ls -l {REMOTE}; true")
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "deploy":
+        deploy(sys.argv[2] if len(sys.argv) > 2 else "bellman-hyperliquid:local")
+    elif cmd == "status":
+        ssh("python3 -", stdin=STATUS.encode())
+    elif cmd == "logs":
+        ssh(f"journalctl -u {UNIT_NAME} --no-pager -n {int(sys.argv[2]) if len(sys.argv) > 2 else 50}")
+    elif cmd == "pull":
+        # It starts over after a dropped connection: every step is idempotent.
+        for attempt in range(3):
+            if attempt:
+                time.sleep(300)
+            try:
+                return pull("--dry-run" in sys.argv[2:])
+            except subprocess.CalledProcessError as e:
+                print(f"  attempt {attempt + 1} failed ({e.returncode}: {str(e.cmd[-1])[:60]})", flush=True)
+        sys.exit(1)
+    elif cmd == "live":
+        live(sys.argv[2:])
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

@@ -489,20 +489,6 @@ fn cpu_usage() -> Option<u64> {
                 .and_then(|s| s.parse().ok())
         })
 }
-fn proof() -> Result<Value> {
-    let v: Value = serde_json::from_reader(
-        File::open(Path::new(ROOT).join("xemm-status.json"))
-            .context("run live_preflight.ps1 first")?,
-    )?;
-    let at = v["checked_utc_ms"]
-        .as_u64()
-        .context("invalid XEMM preflight proof")?;
-    ensure!(
-        v["inactive"] == true && utc_ms() >= at && utc_ms() - at < 60_000,
-        "XEMM inactivity proof must be fresh (60 seconds)"
-    );
-    Ok(v)
-}
 fn terminal(reply: &Value) -> Option<(&str, Decimal, Option<u64>)> {
     let rows = reply.pointer("/response/data/statuses")?.as_array()?;
     let [status] = rows.as_slice() else {
@@ -1097,7 +1083,9 @@ impl Runner {
             let edge = Edge { market, buy: false };
             let order = loop {
                 ensure!(utc_ms() < end, "cleanup deadline expired");
-                self.market.healthy().await?;
+                // A reconnecting feed is "no usable book yet", not a failure: aborting here
+                // left the inventory held and the session blocked.
+                let ready = self.market.healthy().await.is_ok();
                 let e = self.market.engine.lock().await;
                 let qty = quantity::amount(&self.state.attempt.as_ref().unwrap().holdings, token);
                 let prepared = quantity::prepare_residual(
@@ -1109,7 +1097,7 @@ impl Runner {
                     e.now,
                 );
                 drop(e);
-                if let Ok(order) = prepared {
+                if let (true, Ok(order)) = (ready, prepared) {
                     break order;
                 }
                 tokio::time::timeout_at(
@@ -1173,6 +1161,12 @@ impl Runner {
             if self.state.phase == "live_run" && plan.estimate.bps <= e.config.min_profit_bps {
                 return Ok(false);
             }
+            // Model 12, every phase: no entry whose bail-out could lose more than the bound.
+            if plan.bailout_loss_bps.is_none_or(|b| b > e.config.max_bailout_loss_bps) {
+                drop(e);
+                self.log.event("entry_skipped", json!({"route":route.id,"reason":"bailout_loss_bound","bailout_loss_bps":plan.bailout_loss_bps}), true)?;
+                return Ok(false);
+            }
         }
         if !interrupt {
             let count = self
@@ -1214,7 +1208,8 @@ impl Runner {
             };
             let mut order = match order {
                 Ok(o) => o,
-                Err(_) => {
+                Err(error) => {
+                    self.log.event("order_rejected", json!({"edge":planned.edge,"reason":error.to_string(),"next":"cleanup"}), true)?;
                     self.unwind().await?;
                     return Ok(false);
                 }
@@ -1421,6 +1416,10 @@ fn prepare_planned(planned: &Order, input: Decimal, e: &Engine) -> Result<Order>
         4,
     )?;
     ensure!(
+        !quantity::price_moved(planned, &order, &e.config),
+        "planned_price_moved"
+    );
+    ensure!(
         order.qty >= planned.qty,
         "changed book cannot support planned quantity"
     );
@@ -1541,7 +1540,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             serde_json::to_string_pretty(&json!({"network":"mainnet","account":client.account,
             "signer":client.signer,"role":client.user("userRole").await?["role"],
             "spot_balances":client.balances(&u).await?,"open_orders":client.user("openOrders").await?,
-            "effective_spot_fee":fees["userSpotCrossRate"],"routes":required,"xemm_proof":proof().ok(),
+            "effective_spot_fee":fees["userSpotCrossRate"],"routes":required,
             "production_started":false}))?
         );
         return Ok(());
@@ -1581,7 +1580,6 @@ pub async fn run(args: &[String]) -> Result<()> {
         args.iter().any(|s| s == "--allow-real-orders"),
         "real orders require explicit --allow-real-orders"
     );
-    let inactive = proof()?;
     let allowance = client.user("userRateLimit").await?;
     let remaining = allowance["nRequestsCap"]
         .as_u64()
@@ -1687,7 +1685,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                 .iter()
                 .all(|p| p["position"]["szi"].as_str().and_then(|s| dec(s).ok())
                     == Some(Decimal::ZERO)),
-            "existing perp exposure blocks shared-account validation"
+            "perp exposure on the traded account blocks live startup"
         );
         std::fs::create_dir(&dir)?;
         let allowed = if command == "run" {
@@ -1735,7 +1733,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     };
     cfg.amounts_usdc = vec![state.limits.amount];
     let mut log = Evidence::open(dir.clone(), clock.clone())?;
-    log.event("live_preflight",json!({"inactive":inactive,"reference_connector":REFERENCE,"fees":fees,"cpu_quota":cpu(),"source_version":std::fs::read_to_string("SOURCE_SHA256").ok()}),true)?;
+    log.event("live_preflight",json!({"reference_connector":REFERENCE,"fees":fees,"cpu_quota":cpu(),"source_version":std::fs::read_to_string("SOURCE_SHA256").ok()}),true)?;
     log.save(&state, "session_checkpoint")?;
     journal::write_json(&Path::new(ROOT).join("current.json"), &dir)?;
     let market = Market::start(&dir, cfg, u, raw, &client.account, clock).await?;
@@ -1881,6 +1879,7 @@ async fn execute(
                         )
                         .ok()
                         .filter(|p| p.estimate.bps > threshold)
+                        .filter(|p| p.bailout_loss_bps.is_some_and(|b| b <= e.config.max_bailout_loss_bps))
                     } else {
                         None
                     };
@@ -2106,6 +2105,42 @@ mod tests {
         future.books[i].apply(&up);
         future.now = 2;
         assert!(prepare_planned(&p.orders[1], dec("49.28").unwrap(), &future).is_err());
+    }
+    fn requote(e: &mut Engine, index: u32, bid: &str, ask: &str) {
+        let i = e.universe.markets.iter().position(|m| m.index == index).unwrap();
+        let raw = json!({"channel":"l2Book","data":{"coin":format!("@{index}"),"time":2,"levels":[[{"px":bid,"sz":"100000"}],[{"px":ask,"sz":"100000"}]]}}).to_string();
+        let up = crate::book::parse(&raw, &e.universe, 2, 2).unwrap().unwrap();
+        assert!(e.books[i].apply(&up));
+        e.now = 2;
+    }
+    fn plan(e: &Engine) -> quantity::LivePlan {
+        let route = routes(&e.universe, &e.config).unwrap()[0].clone();
+        quantity::live_plan(&route, Decimal::from(50), &Balances::new(), &e.books, &e.universe, &e.config, e.now).unwrap()
+    }
+    #[test]
+    fn live_plan_rejects_thin_exit() {
+        // USDC -> HYPE -> USDT0 -> USDC. Liquid exits: well inside the 100 bps bound.
+        let mut e = priced_engine();
+        let bound = e.config.max_bailout_loss_bps;
+        assert!(plan(&e).bailout_loss_bps.unwrap() <= bound);
+        // HYPE/USDC bid collapses while the route itself still prices: dumping leg 1's HYPE
+        // would lose about half the stake (2026-11-30: bought at 1.74, bid 0.41).
+        requote(&mut e, 107, "40", "86.457");
+        assert!(plan(&e).bailout_loss_bps.unwrap() > Decimal::from(5000));
+    }
+    #[test]
+    fn prepare_planned_rejects_sell_repriced_past_bound() {
+        let e = priced_engine();
+        let p = plan(&e);
+        let sell = &p.orders[1];
+        assert!(!sell.edge.buy);
+        // 8 bps lower: sent. 6% lower (2026-11-21: 58.69 -> 55.10): not sent, cleanup instead.
+        let mut near = priced_engine();
+        requote(&mut near, 207, "86.404", "86.50");
+        assert!(prepare_planned(sell, sell.qty, &near).is_ok());
+        let mut far = priced_engine();
+        requote(&mut far, 207, "81.28", "86.50");
+        assert_eq!(prepare_planned(sell, sell.qty, &far).unwrap_err().to_string(), "planned_price_moved");
     }
     #[test]
     fn cleanup_sells_whole_lots_below_minimum_with_fixed_limit() {

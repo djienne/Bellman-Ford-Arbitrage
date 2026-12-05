@@ -4,3 +4,4 @@
 *.bak
 *.env
 !*.env.example
+/runs-tokyo/

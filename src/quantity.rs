@@ -379,7 +379,10 @@ pub fn live_plan(
     cfg: &Config,
     now: u64,
 ) -> Result<LivePlan> {
-    pooled_plan(route, start, carry, books, u, cfg, now, None, 4)
+    let mut plan = pooled_plan(route, start, carry, books, u, cfg, now, None, 4)?;
+    // Real orders get the model-12 figure too; the callers compare it with the bound.
+    plan.bailout_loss_bps = Some(bailout_loss_bps(&plan, books, u, cfg, now, None, true));
+    Ok(plan)
 }
 
 /// Estimates consume a private shadow copy, never the account's liquidity.
@@ -527,6 +530,9 @@ pub fn pooled_plan(
 /// does when the next leg fails or fills in part. 2026-11-30: 13.46 of a token bought at
 /// 1.74 USDC went at its 0.41 bid and lost 17.91 of 25 USDC in two accounts.
 /// A whole lot with no fresh direct bid counts as worthless.
+/// `mark_dust`: paper cannot spend a sub-lot remainder, so it counts as lost there. Real
+/// accounts keep it as marked inventory, and at a 50 USDC stake one HYPE lot is ~170 bps:
+/// counted as lost it would block every small real entry, thin exit or not.
 /// Ceiling: top bid only, and at decision time only: cleanup still sells into a bid that
 /// collapses during the attempt. If sizes outgrow the top level, walk the levels like
 /// `prepare_cleanup`.
@@ -536,7 +542,8 @@ pub fn bailout_loss_bps(
     u: &Universe,
     cfg: &Config,
     now: u64,
-    shadow: &Shadow,
+    shadow: Option<&Shadow>,
+    mark_dust: bool,
 ) -> Decimal {
     let value = |b: &Balances| -> Decimal {
         b.iter()
@@ -549,7 +556,8 @@ pub fn bailout_loss_bps(
                     .and_then(|e| {
                         let view = books[e.market].execution_side(false, now, cfg, None, 5).ok()?;
                         let net = Decimal::ONE - u.markets[e.market].fee;
-                        mul(mul(floor(q, dp), view.rows.first()?.px).ok()?, net).ok()
+                        let q = if mark_dust { q } else { floor(q, dp) };
+                        mul(mul(q, view.rows.first()?.px).ok()?, net).ok()
                     })
                     .unwrap_or_default()
             })
@@ -557,12 +565,12 @@ pub fn bailout_loss_bps(
     };
     let total_loss = Decimal::from(10000);
     let mut balances = plan.opening.clone();
-    let mut hypothetical = shadow.clone();
+    let mut hypothetical = shadow.cloned();
     let before = value(&balances);
     let mut worst = Decimal::ZERO;
     for o in plan.orders.split_last().map_or(&[][..], |(_, rest)| rest) {
         let book = &books[o.edge.market];
-        let Ok(f) = execute_model(o, book, u, cfg, now, Some(&mut hypothetical), 4) else {
+        let Ok(f) = execute_model(o, book, u, cfg, now, hypothetical.as_mut(), 4) else {
             return total_loss;
         };
         if apply_fill(&mut balances, o.edge, &f, u).is_err() {
@@ -571,6 +579,20 @@ pub fn bailout_loss_bps(
         worst = worst.max(before - value(&balances));
     }
     div(worst, plan.estimate.start).map_or(total_loss, |r| r * total_loss)
+}
+
+/// Model 12: a later leg repriced further from its planned limit than the bail-out bound.
+/// 2026-11-21: leg 3 sold HYPE at 55.10, 0.4 s after leg 2 bought it at 58.69 and while
+/// HYPE/USDC still bid 58.86 (-631 bps). Such a leg is not sent; cleanup sells direct.
+/// ponytail: cleanup's own price is bounded at entry only (`bailout_loss_bps`); comparing
+/// both exits here is the upgrade.
+pub fn price_moved(planned: &Order, repriced: &Order, cfg: &Config) -> bool {
+    let (worse, better) = if repriced.edge.buy {
+        (repriced.limit, planned.limit)
+    } else {
+        (planned.limit, repriced.limit)
+    };
+    worse * Decimal::from(10000) > better * (Decimal::from(10000) + cfg.max_bailout_loss_bps)
 }
 pub fn execute(
     order: &Order,

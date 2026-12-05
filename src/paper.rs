@@ -744,15 +744,8 @@ impl Account {
                 now,
             )
             .and_then(|o| {
-                // Model 12: a leg repriced further from its plan than the bail-out bound is not
-                // sent; cleanup sells the holding direct instead. 2026-11-21: leg 3 sold HYPE
-                // at 55.10, 0.4 s after leg 2 bought it at 58.69 and while HYPE/USDC still bid
-                // 58.86 (-631 bps). Nothing compared a repriced limit with the plan before.
-                // ponytail: cleanup's own price is bounded at entry only
-                // (`quantity::bailout_loss_bps`); comparing both exits here is the upgrade.
-                let (worse, better) = if o.edge.buy { (o.limit, planned.limit) } else { (planned.limit, o.limit) };
-                let bound = Decimal::from(10000) + cfg.max_bailout_loss_bps;
-                ensure!(model < 12 || worse * Decimal::from(10000) <= better * bound, "planned_price_moved");
+                // Model 12: such a leg is not sent; cleanup sells the holding direct instead.
+                ensure!(model < 12 || !quantity::price_moved(planned, &o, cfg), "planned_price_moved");
                 Ok(o)
             }) {
                 // Bounded: past the age limit itself repricing fails and cleanup starts.

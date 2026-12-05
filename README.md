@@ -169,6 +169,12 @@ It uses fast public depth only and records ping RTT, cadence, receipt-to-parse d
 
 Review coverage after 24 hours, and accumulate at least seven **healthy** recording days across activity conditions before drawing conclusions.
 
+## Tokyo VPS
+
+`vps.py` deploys the paper bot to a Linux server as a systemd unit and brings its recordings home (`deploy`, `status`, `logs`, `pull`, `live ...`; see its header). The binary is taken from the image built and tested here; nothing compiles on the server. Without `HL_PUBLIC_WS` the bot connects to Hyperliquid directly and records raw frames, so those runs replay with no archive.
+
+**Not deployed yet (2026-12-05).** Hyperliquid allows one IP 10 WebSocket connections; XEMM's units on the existing Tokyo server hold 7, and this bot needs 1 for paper plus 1 for a live session. `vps.py` refuses a host that runs XEMM units. The bot needs its own small server or address: set `BELLMAN_HOST=user@ip` in `freqtrade\VPSps.env`, then `python vps.py deploy`. See [validation](DOCS/VALIDATION.md#real-order-guards-and-the-tokyo-vps--5-december-2026).
+
 ## Layout
 
 | Path | Contents |
@@ -195,20 +201,25 @@ The default build excludes signing. Build the optional feature explicitly for on
 
 ```powershell
 docker compose build --build-arg FEATURES=live screener
-docker compose run --rm --no-deps -T -v ./hyperliquid.env:/run/secrets/hyperliquid.env:ro screener live check
-.\live_preflight.ps1
-docker compose run --rm --no-deps -T -v ./hyperliquid.env:/run/secrets/hyperliquid.env:ro screener live validate --residual-check --session spot-residual-ID --allow-real-orders
+docker compose run --rm --no-deps -T -v ./hyperliquid.tokyo.env:/run/secrets/hyperliquid.env:ro screener live check
+docker compose run --rm --no-deps -T -v ./hyperliquid.tokyo.env:/run/secrets/hyperliquid.env:ro screener live validate --residual-check --session spot-residual-ID --allow-real-orders
 ```
 
-Use a fresh ID once. Reusing it cannot fund another account or repeat validation. Credentials stay local, ignored and mounted read-only; they are absent from the continuous service. These commands operate on **mainnet real money**, even though the chosen subaccount is used for testing. The sibling connector is reference code only; the preflight script only reads its Docker state.
+`docker compose build` puts the live build under the `:local` tag the paper service uses; rebuild without the argument afterwards, or build under another tag as `vps.py live build` does.
+
+**Use a dedicated subaccount and its own API wallet (`hyperliquid.tokyo.env`).** Until 2026-12-05 this project's key file was XEMM's, and XEMM's live bot trades with that key on the Tokyo VPS. Hyperliquid numbers orders per key, so a session sharing it would collide with real orders; the old "XEMM inactive" proof only looked at Docker on this PC and was removed. The old file is kept as `hyperliquid.shared-with-xemm.env` and must not be used for orders. `vps.py live creds` refuses a file holding XEMM's wallet or key.
+
+**Model-12 guards on real orders (2026-12-05).** A real entry is skipped when its bail-out figure (`bailout_loss_bps` on `entry_plan`) exceeds `max_bailout_loss_bps`, in every mode (`entry_skipped`, reason `bailout_loss_bound`). Sub-lot remainders are valued at the bid there, as live accounting marks them; counted as lost, one HYPE lot (~170 bps of 50 USDC) would block every small entry. A later leg re-priced further than the bound from its plan is not sent (`order_rejected`, reason `planned_price_moved`) and the attempt unwinds; before, only buys were held to the plan. Cleanup now waits out a feed reconnect inside its 120-second deadline instead of ending the session with inventory held. None of this has met a real order yet.
+
+Use a fresh ID once. Reusing it cannot fund another account or repeat validation. Credentials stay local, ignored and mounted read-only; they are absent from the continuous service. These commands operate on **mainnet real money**, even though the chosen subaccount is used for testing. The sibling connector is reference code only.
 
 Live accounting version 2 pools confirmed strategy leftovers, sizes intermediate buys backward from downstream lots, and includes opening non-USDC inventory in the loss baseline. Live ranking uses the same plan as execution; selling old inventory is not counted as new arbitrage profit. Paper formats 1–4 keep their recorded assumptions. Cleanup sells every remaining whole lot directly to USDC using `FrontendMarket` with the existing 50-bps limit; its sub-$10 exception is restricted to confirmed-inventory sells. Each token gets at most two cleanup submissions, with a durable 120-second deadline and no retry of unknown orders. Only confirmed sub-lot balances may remain, marked separately at fresh bids. Their dollar value depends on the token's lot size, not a fixed dust allowance.
 
 The targeted residual check deliberately retains one extra HYPE lot from the second triangle's closing IOC, then immediately sells it through the cleanup path. It does not repeat the earlier interrupted-first-leg test. A failed cleanup blocks further testing. No extra purchases are made just to dispose of sub-lot dust.
 
-Validation permits 50-USDC opening allocations, a 5-USDC session loss stop, 32 signed actions with cleanup reserves, two attempts per required triangle and a 30-minute entry deadline. Both modes test `USDC → HYPE → USDT0 → USDC` and `USDC → USDE → HYPE → USDC`. Omitting `--residual-check` selects the original comprehensive test: cancellation, zero-fill IOC, lost acknowledgement and a deliberate exit while holding the first leg. Inspect that session with `live reconcile --session ID`, then explicitly invoke `live cleanup --session ID --allow-real-orders` with the same read-only credential mount and a fresh preflight. Forced tests are execution diagnostics, not profitable-arbitrage evidence; the loss stop cannot guarantee final loss.
+Validation permits 50-USDC opening allocations, a 5-USDC session loss stop, 32 signed actions with cleanup reserves, two attempts per required triangle and a 30-minute entry deadline. Both modes test `USDC → HYPE → USDT0 → USDC` and `USDC → USDE → HYPE → USDC`. Omitting `--residual-check` selects the original comprehensive test: cancellation, zero-fill IOC, lost acknowledgement and a deliberate exit while holding the first leg. Inspect that session with `live reconcile --session ID`, then explicitly invoke `live cleanup --session ID --allow-real-orders` with the same read-only credential mount. Forced tests are execution diagnostics, not profitable-arbitrage evidence; the loss stop cannot guarantee final loss.
 
-Real legs use actual confirmed fills, fee tokens and reconciled spot balances, without simulated latency. Live estimates read `userSpotCrossRate` and the configured market adjustments; fill fees are authoritative. Unknown orders are reconciled by their original IDs and never resent. Version-2 cleanup permits two submissions per token within a durable 120-second deadline; legacy sessions retain their reverse-path recovery. Confirmed sub-lot residuals remain inventory; marks use fresh direct-USDC bids and are never spendable. Unknown marks or remaining whole lots block new trading. The shared XEMM key may be used only while its live trading is inactive; a per-signer file lock prevents duplicate owners in this project. Foreign orders, fills or unexplained balance changes block new trading.
+Real legs use actual confirmed fills, fee tokens and reconciled spot balances, without simulated latency. Live estimates read `userSpotCrossRate` and the configured market adjustments; fill fees are authoritative. Unknown orders are reconciled by their original IDs and never resent. Version-2 cleanup permits two submissions per token within a durable 120-second deadline; legacy sessions retain their reverse-path recovery. Confirmed sub-lot residuals remain inventory; marks use fresh direct-USDC bids and are never spendable. Unknown marks or remaining whole lots block new trading. A per-signer file lock prevents duplicate owners on one host; it cannot see another host. Foreign orders, fills or unexplained balance changes block new trading.
 
 Evidence is separate in `runs/live/<session>/`: durable intents, responses, actual fills, balance checkpoints and an observer-only public/account tape. Its tape can be verified with ordinary `replay --verify`; it cannot create counterfactual paper accounts. Live recovery never advances an old forward route automatically. Storage failure stops inventory orders; only cancellation of this session's resting orders is attempted without a durable intent, leaving recovery explicitly unresolved.
 
