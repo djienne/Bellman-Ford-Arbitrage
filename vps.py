@@ -143,10 +143,14 @@ except Exception as e:
 # A dead route fails in ~1 min instead of hanging; stalls of tens of seconds are ridden out.
 OPTS = ["-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30",
         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+# Seconds for one command or file; minutes are normal. On 2026-12-23 an ssh.exe of XEMM's pull never
+# exited after its command had finished, and Windows ended that whole pull 3 h later.
+HANG_S = 900
 
 
 def ssh(cmd, stdin=None, capture=False):
-    return subprocess.run(["ssh", *OPTS, HOST, cmd], input=stdin, check=True, capture_output=capture, text=capture)
+    return subprocess.run(["ssh", *OPTS, HOST, cmd], input=stdin, check=True, capture_output=capture, text=capture,
+                          timeout=HANG_S)
 
 
 def binary(image):
@@ -244,8 +248,12 @@ def pull(dry_run):
         local.parent.mkdir(parents=True, exist_ok=True)
         part = local.with_name(local.name + ".part")
         # A relative target: scp would read a drive letter (C:) as a host name.
-        got = subprocess.run(["scp", "-q", "-l", "16000", *OPTS, f"{HOST}:{runs}/{rel}", part.name], cwd=part.parent)
-        if got.returncode != 0 or sha256(part) != remote[rel]:
+        try:
+            copied_ok = subprocess.run(["scp", "-q", "-l", "16000", *OPTS, f"{HOST}:{runs}/{rel}", part.name],
+                                       cwd=part.parent, timeout=HANG_S).returncode == 0
+        except subprocess.TimeoutExpired:
+            copied_ok = False
+        if not copied_ok or sha256(part) != remote[rel]:
             part.unlink(missing_ok=True)
             failed += 1
             print(f"  FAILED {rel}: copy or checksum; the next pull retries it")
@@ -347,14 +355,14 @@ def main():
     elif cmd == "logs":
         ssh(f"journalctl -u {UNIT_NAME} --no-pager -n {int(sys.argv[2]) if len(sys.argv) > 2 else 50}")
     elif cmd == "pull":
-        # It starts over after a dropped connection: every step is idempotent.
+        # It starts over after a dropped or hung connection: every step is idempotent.
         for attempt in range(3):
             if attempt:
                 time.sleep(300)
             try:
                 return pull("--dry-run" in sys.argv[2:])
-            except subprocess.CalledProcessError as e:
-                print(f"  attempt {attempt + 1} failed ({e.returncode}: {str(e.cmd[-1])[:60]})", flush=True)
+            except subprocess.SubprocessError as e:
+                print(f"  attempt {attempt + 1} failed ({getattr(e, 'returncode', 'hung')}: {str(e.cmd[-1])[:60]})", flush=True)
         sys.exit(1)
     elif cmd == "live":
         live(sys.argv[2:])
