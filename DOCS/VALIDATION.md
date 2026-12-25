@@ -2,6 +2,29 @@
 
 Chronological evidence, 28–30 September 2026. Each section's counts, quotas, paths and source hashes describe that dated run. The initial public tests were paper-only; the later [bounded live tests](#bounded-mainnet-spot-execution-30-september-2026) and [residual cleanup retest](#residual-sizing-and-immediate-real-cleanup-30-september-2026) used real orders. None establishes profitable live arbitrage. Current operating instructions are in the [README](../README.md).
 
+## Real orders from this PC, with faults — 25 December 2026
+
+Own sub-account and API wallet, 100.46 USDC spot, 50 USDC per loop. The automatic mode ran with `--rehearsal-bps -60`, so the loops are deliberate losers: this tests execution, not profit.
+
+| Test (session) | Result |
+|---|---|
+| `validate`: post-only and cancel, IOC without a fill, two triangles, one reply thrown away, stop while holding leg 1 (`spot-live-20261225-1`) | Pass; the separate `cleanup` sold the held HYPE once |
+| Automatic mode, 75 s (`auto-20261225-1`) | 4 entries: 3 completed, 1 sold after leg 2 because the book had moved |
+| SIGKILL with an order in flight (`kill-20261225-1`) | The order had filled; `cleanup` found the fill, sent no second one, sold it |
+| Network cut for 8 s with an order in flight (`net-20261225-1`) | Reply lost, fill recovered, inventory sold, two more loops completed in the same session |
+| SIGTERM while holding leg 1 (`term-20261225-1`, `-2`) | Sold; the first run stayed blocked (fixed), the second restarted without a cleanup |
+| Normal 5 bps threshold, 20 s (`normal-20261225-1`) | No entry |
+
+Audit from the exchange's own fills: 46 fills, 1,840 USDC volume, identical to the bot's ledgers; rebuilt balances equal the real ones exactly; 47 orders, 47 distinct ids, none open. Total cost 1.83 USDC, of which 0.93 fees.
+
+Found on the way and fixed:
+
+- `state.json` was read unbuffered, one byte per system call: 40 s for 200 KB on a Docker Desktop bind mount, before every start and every `cleanup`, so also while holding inventory. Now 5 s for the whole command.
+- One failed read, a feed reconnect, a missing mark or a price gone stale before sending ended the session. See the README for what happens now.
+- `spotState` can carry the balances from before the fill it arrives with (305 ms after the reply, session `spot-live-20261225-1`). The balance check refused it, as it should; REST is now asked after 150 ms.
+
+From this PC an order takes 0.84 to 1.06 s to be answered and a triangle 2.4 to 5.4 s from first to last fill.
+
 ## Real-order guards and the Tokyo VPS — 5 December 2026
 
 Goal: run the bot on the Tokyo VPS as XEMM does, paper first, and prepare real orders. Result: the real-order code is prepared and tested without an order. The paper bot runs on the VPS since 05:54 UTC, on XEMM's address, after the user accepted 8 of Hyperliquid's 10 connections for the paper bot only; a real-order session there is still refused.

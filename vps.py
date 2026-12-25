@@ -7,7 +7,7 @@
   python vps.py pull [--dry-run] # copy closed recordings to runs-tokyo/, verify, delete the VPS's
                                  # finished runs, keep the local copy under LOCAL_CAP_BYTES
   python vps.py live build       # build the live-feature image and upload its binary (no credentials)
-  python vps.py live creds       # upload hyperliquid.tokyo.env (mode 600); refuses XEMM's key
+  python vps.py live creds       # upload HYPERLIQUID_KEYS/bellman_ford.env (mode 600); refuses XEMM's key
   python vps.py live check       # read-only: balances, open orders, fee, routes
   python vps.py live reconcile --session ID     # read-only
   python vps.py live validate|cleanup|run ...   # REAL ORDERS: needs --allow-real-orders and the
@@ -89,7 +89,7 @@ LOCAL = ROOT / "runs-tokyo"
 # ~0.5 GB/day expected (October's direct-feed runs): about two months. Oldest runs go first.
 LOCAL_CAP_BYTES = 30e9
 XEMM_CREDS = ROOT.parent / "XEMM" / "CROSS_EXCHANGE_MARKET_MAKING_LIGHTER_ASTER" / "LIGHTER_ASTER_BOT" / "hyperliquid.env"
-LIVE_CREDS = ROOT / "hyperliquid.tokyo.env"
+LIVE_CREDS = ROOT.parent / "HYPERLIQUID_KEYS" / "bellman_ford.env"
 LIVE_UNIT = "bellman-live"
 
 # Below every XEMM unit: its timing is real money. Reusing the epoch ID restores the accounts.
@@ -320,7 +320,7 @@ def live(args):
         # per key: a session sharing it would collide with real money. Fail closed.
         new, xemm = fields(LIVE_CREDS), fields(XEMM_CREDS)
         if any(new.get(k) == xemm.get(k) for k in ("wallet_address", "private_key")):
-            sys.exit("refused: hyperliquid.tokyo.env holds XEMM's wallet or key; create a dedicated subaccount and API wallet")
+            sys.exit("refused: HYPERLIQUID_KEYS/bellman_ford.env holds XEMM's wallet or key; create a dedicated subaccount and API wallet")
         upload({"hyperliquid.env": (LIVE_CREDS.read_bytes(), 0o600)}, LIVE_REMOTE)
         ssh(f"chmod 600 {LIVE_REMOTE}/hyperliquid.env && ls -l {LIVE_REMOTE}/hyperliquid.env")
     elif action in ("check", "reconcile"):

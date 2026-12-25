@@ -66,7 +66,9 @@ impl Client {
             .map_err(|_| anyhow::anyhow!("invalid private key encoding"))?;
         let key =
             SigningKey::from_slice(&raw).map_err(|_| anyhow::anyhow!("invalid signing key"))?;
-        let address: [u8; 20] = hex::decode(field("wallet_address")?.trim_start_matches("0x"))
+        // The Hyperliquid site copies a sub-account address as HL:0x...
+        let address = field("wallet_address")?.trim_start_matches("HL:");
+        let address: [u8; 20] = hex::decode(address.trim_start_matches("0x"))
             .context("invalid account address")?
             .try_into()
             .map_err(|_| anyhow::anyhow!("account address must be 20 bytes"))?;
@@ -98,11 +100,21 @@ impl Client {
             base: BASE.into(),
         })
     }
+    /// Reads are safe to repeat, so one lost reply does not end a session. Orders never are.
     pub async fn info(&self, body: Value) -> Result<Value> {
+        for wait in [250, 1000] {
+            if let Ok(v) = self.read(&body).await {
+                return Ok(v);
+            }
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+        self.read(&body).await
+    }
+    async fn read(&self, body: &Value) -> Result<Value> {
         Ok(self
             .http
             .post(format!("{}/info", self.base))
-            .json(&body)
+            .json(body)
             .send()
             .await?
             .error_for_status()?
@@ -111,6 +123,19 @@ impl Client {
     }
     pub async fn user(&self, kind: &str) -> Result<Value> {
         self.info(json!({"type":kind,"user":self.account})).await
+    }
+    /// Whether this key may sign for this account, known before any order is sent.
+    pub async fn authorized(&self) -> Result<bool> {
+        let account = self.user("userRole").await?;
+        let signer = self
+            .info(json!({"type":"userRole","user":self.signer}))
+            .await?;
+        let owner = account["data"]["master"].as_str().unwrap_or(&self.account);
+        Ok(self.signer.eq_ignore_ascii_case(owner)
+            || signer["role"] == "agent"
+                && signer["data"]["user"]
+                    .as_str()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(owner)))
     }
     pub async fn balances(&self, universe: &Universe) -> Result<Balances> {
         balances(&self.user("spotClearinghouseState").await?, universe)
@@ -571,9 +596,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let path = std::env::temp_dir().join(format!("hl-env-{}", crate::hyperliquid::utc_ns()));
-        std::fs::write(&path,"wallet_address=0x1111111111111111111111111111111111111111\nprivate_key=0000000000000000000000000000000000000000000000000000000000000001\nis_vault=true\n").unwrap();
+        std::fs::write(&path,"wallet_address=HL:0x1111111111111111111111111111111111111111\nprivate_key=0000000000000000000000000000000000000000000000000000000000000001\nis_vault=true\n").unwrap();
         let mut client = Client::load(&path).unwrap();
         std::fs::remove_file(path).unwrap();
+        assert_eq!(client.account, format!("0x{}", "11".repeat(20)));
         client.base = endpoint;
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();

@@ -207,16 +207,20 @@ The executable keeps its historical name, `bellman-arb`.
 The default build excludes signing. Build the optional feature explicitly for one-off tests:
 
 ```powershell
-docker compose build --build-arg FEATURES=live screener
-docker compose run --rm --no-deps -T -v ./hyperliquid.tokyo.env:/run/secrets/hyperliquid.env:ro screener live check
-docker compose run --rm --no-deps -T -v ./hyperliquid.tokyo.env:/run/secrets/hyperliquid.env:ro screener live validate --residual-check --session spot-residual-ID --allow-real-orders
+docker build --build-arg FEATURES=live -t bellman-hyperliquid:live .   # never the paper service's :local tag
+$live = 'run','--rm','--init','--stop-timeout','150','--cpus','1','--memory','512m','-v',"$PWD/runs/live:/app/runs/live",'-v',"$PWD/../HYPERLIQUID_KEYS/bellman_ford.env:/run/secrets/hyperliquid.env:ro",'bellman-hyperliquid:live','live'
+docker @live check
+docker @live validate --session spot-live-ID --allow-real-orders
+docker @live run --session auto-ID --allow-real-orders --routes '107B>207S>166S,107S>150B>255B' --amount-usdc 50 --loss-usdc 3 --duration 75 --rehearsal-bps -60
 ```
 
-`docker compose build` puts the live build under the `:local` tag the paper service uses; rebuild without the argument afterwards, or build under another tag as `vps.py live build` does.
+`--rehearsal-bps` makes `live run` enter loops from that estimate up, losing ones included, so the automatic path can be tested without waiting days for a real opportunity. Without it the configured `min_profit_bps` applies.
 
-**Use a dedicated subaccount and its own API wallet (`hyperliquid.tokyo.env`).** Until 2026-12-05 this project's key file was XEMM's, and XEMM's live bot trades with that key on the Tokyo VPS. Hyperliquid numbers orders per key, so a session sharing it would collide with real orders; the old "XEMM inactive" proof only looked at Docker on this PC and was removed. The old file is kept as `hyperliquid.shared-with-xemm.env` and must not be used for orders. `vps.py live creds` refuses a file holding XEMM's wallet or key.
+**Use a dedicated subaccount and its own API wallet (`../HYPERLIQUID_KEYS/bellman_ford.env`, since 2026-12-25).** Until 2026-12-05 this project's key file was XEMM's, and XEMM's live bot trades with that key on the Tokyo VPS. Hyperliquid numbers orders per key, so a session sharing it would collide with real orders; the old "XEMM inactive" proof only looked at Docker on this PC and was removed. The old file is kept as `hyperliquid.shared-with-xemm.env` and must not be used for orders. `vps.py live creds` refuses a file holding XEMM's wallet or key.
 
-**Model-12 guards on real orders (2026-12-05).** A real entry is skipped when its bail-out figure (`bailout_loss_bps` on `entry_plan`) exceeds `max_bailout_loss_bps`, in every mode (`entry_skipped`, reason `bailout_loss_bound`). Sub-lot remainders are valued at the bid there, as live accounting marks them; counted as lost, one HYPE lot (~170 bps of 50 USDC) would block every small entry. A later leg re-priced further than the bound from its plan is not sent (`order_rejected`, reason `planned_price_moved`) and the attempt unwinds; before, only buys were held to the plan. Cleanup now waits out a feed reconnect inside its 120-second deadline instead of ending the session with inventory held. None of this has met a real order yet.
+**Model-12 guards on real orders (2026-12-05).** A real entry is skipped when its bail-out figure (`bailout_loss_bps` on `entry_plan`) exceeds `max_bailout_loss_bps`, in every mode (`entry_skipped`, reason `bailout_loss_bound`). Sub-lot remainders are valued at the bid there, as live accounting marks them; counted as lost, one HYPE lot (~170 bps of 50 USDC) would block every small entry. A later leg re-priced further than the bound from its plan is not sent (`order_rejected`, reason `planned_price_moved`) and the attempt unwinds; before, only buys were held to the plan. Cleanup now waits out a feed reconnect inside its 120-second deadline instead of ending the session with inventory held. Tested with real orders on 2026-12-25 ([results](DOCS/VALIDATION.md)).
+
+**What ends a session, and what does not (2026-12-25).** Reads are repeated up to three times; orders never are. A feed reconnect, a briefly missing mark, a trailing read server or a price that goes stale during the durable write no longer ends a session: the bot waits, or sells what it holds and continues. SIGTERM sells the inventory and leaves the session unblocked. After a crash, run `live cleanup --session ID --allow-real-orders`: it finds out what the last order did and sells the rest.
 
 Use a fresh ID once. Reusing it cannot fund another account or repeat validation. Credentials stay local, ignored and mounted read-only; they are absent from the continuous service. These commands operate on **mainnet real money**, even though the chosen subaccount is used for testing. The sibling connector is reference code only.
 

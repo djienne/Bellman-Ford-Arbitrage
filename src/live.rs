@@ -24,8 +24,16 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 
 const REFERENCE: &str = "XEMM 7863f14bc104c85a5015c2f283f77453f3ad67ec";
 const ROOT: &str = "runs/live";
+const NOT_SENT: &str = "not_sent";
+const OPERATOR_STOP: &str = "operator stopped live owner; forward execution stopped";
 fn utc_ms() -> u64 {
     hyperliquid::utc_ns() / 1_000_000
+}
+
+/// In one read: serde reads an unbuffered file byte by byte, which took 40 s for a 200 KB
+/// state.json on a Docker Desktop bind mount, also before a cleanup.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -34,6 +42,9 @@ struct Limits {
     loss: Decimal,
     duration_secs: u64,
     max_actions: u32,
+    /// Rehearsal of the automatic mode: enter loops from this estimate up, losing ones included.
+    #[serde(default)]
+    rehearsal_bps: Option<Decimal>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Sent {
@@ -580,7 +591,7 @@ impl Runner {
     fn nonce(&mut self) -> Result<u64> {
         let path = Path::new(ROOT).join(format!("nonce-{}.json", self.state.signer));
         let previous = if path.exists() {
-            serde_json::from_reader::<_, u64>(File::open(&path)?)?
+            read_json::<u64>(&path)?
         } else {
             0
         };
@@ -595,7 +606,42 @@ impl Runner {
         self.state.last_nonce = nonce;
         Ok(nonce)
     }
+    /// The venue's read servers can trail its stream for a moment; a real difference persists.
     async fn check_account(&mut self) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.audit_account().await {
+                Err(_) if Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(500)).await
+                }
+                result => return result,
+            }
+        }
+    }
+    /// Marks are briefly missing when a book is quiet or the feed reconnects: wait for them.
+    async fn await_marks(&self, balances: &Balances) -> Result<quantity::InventoryMark> {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let e = self.market.engine.lock().await;
+            let mark = self.mark(balances, &e);
+            drop(e);
+            if mark.indicative_usdc.is_some() {
+                return Ok(mark);
+            }
+            tokio::time::timeout_at(until.into(), self.market.changed.notified())
+                .await
+                .context("missing residual marks")?;
+        }
+    }
+    fn threshold(&self) -> Decimal {
+        let limits = &self.state.limits;
+        limits.rehearsal_bps.unwrap_or(self.state.config.min_profit_bps)
+    }
+    /// Room for every leg plus two cleanup orders per leg.
+    fn action_room(&self, legs: usize) -> bool {
+        self.state.actions + 3 * legs as u32 + 2 <= self.state.limits.max_actions
+    }
+    async fn audit_account(&mut self) -> Result<()> {
         let rows = self.client.user("openOrders").await?;
         let own: BTreeSet<_> = self.state.orders.iter().map(|o| o.cloid.as_str()).collect();
         ensure!(
@@ -639,13 +685,13 @@ impl Runner {
             "session entry deadline reached"
         );
         ensure!(
-            self.state.actions + legs as u32 + 2 * legs as u32 + 2 <= self.state.limits.max_actions,
+            self.action_room(legs),
             "insufficient action reserve for unwind"
         );
         self.check_account().await?;
-        let e = self.market.engine.lock().await;
-        let mark = self.mark(&self.owned(), &e);
+        let mark = self.await_marks(&self.owned()).await?;
         let inventory = mark.indicative_usdc.context("missing residual marks")?;
+        let e = self.market.engine.lock().await;
         ensure!(
             mark.all_dust && (self.state.format >= 2 || inventory <= Decimal::from(5)),
             "material/accumulated residual exposure"
@@ -769,13 +815,20 @@ impl Runner {
         self.log.save(&self.state, "durable_order_intent")?;
         if let Some(source) = &self.state.orders[i].order.source {
             let now = self.log.clock.ns();
-            ensure!(
-                now.saturating_sub(source.price_receipt_ns)
-                    <= self.state.config.quote_age_ms * 1_000_000
-                    && now.saturating_sub(source.receipt_ns)
-                        <= self.state.config.depth_age_ms * 1_000_000,
-                "prepared observation expired before send"
-            );
+            if now.saturating_sub(source.price_receipt_ns)
+                > self.state.config.quote_age_ms * 1_000_000
+                || now.saturating_sub(source.receipt_ns)
+                    > self.state.config.depth_age_ms * 1_000_000
+            {
+                // The price went stale during the durable write. Nothing was sent, so the
+                // outcome is known: no fill. The caller cleans up or prepares a new order.
+                self.state.actions -= 1;
+                let o = &mut self.state.orders[i];
+                o.terminal = Some(NOT_SENT.into());
+                o.applied = true;
+                self.log.save(&self.state, "order_not_sent")?;
+                return Ok(i);
+            }
         }
         let sent = self.log.clock.ns();
         let reply = self
@@ -837,7 +890,10 @@ impl Runner {
             return Ok(self.state.orders[i].full);
         }
         let began = Instant::now();
-        let mut next_rest = Instant::now();
+        // After a definite reply the stream usually brings fill and balances within 130 ms; its
+        // balances can also be the ones from before the fill (2026-12-25), then REST decides.
+        let answered = self.state.orders[i].response.as_ref().and_then(terminal);
+        let mut next_rest = began + Duration::from_millis(150 * u64::from(answered.is_some()));
         while began.elapsed() < Duration::from_secs(60)
             && self.cleanup_deadline.is_none_or(|d| Instant::now() < d)
         {
@@ -988,7 +1044,8 @@ impl Runner {
             if use_rest {
                 next_rest = Instant::now() + Duration::from_secs(2);
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let news = self.market.changed.notified();
+            let _ = tokio::time::timeout(Duration::from_millis(200), news).await;
         }
         bail!(
             "order {} remains unresolved; no resubmission",
@@ -1040,10 +1097,8 @@ impl Runner {
         self.log.save(&self.state, "residual_cleanup_started")?;
         loop {
             let token = {
-                let e = self.market.engine.lock().await;
                 let holdings = &self.state.attempt.as_ref().unwrap().holdings;
-                let mark = self.mark(holdings, &e);
-                mark.indicative_usdc.context("missing cleanup marks")?;
+                let mark = self.await_marks(holdings).await?;
                 let mut rows: Vec<_> = mark
                     .marks
                     .iter()
@@ -1119,6 +1174,11 @@ impl Runner {
                 .submit_for(order, wire::Purpose::Residual, false)
                 .await?;
             self.resolve(i).await?;
+            if self.state.orders[i].terminal.as_deref() == Some(NOT_SENT) {
+                // Bounded by the cleanup deadline.
+                let a = self.state.attempt.as_mut().unwrap();
+                *a.cleanup_counts.get_mut(&token).unwrap() -= 1;
+            }
         }
         self.cleanup_deadline = None;
         self.check_account().await
@@ -1132,8 +1192,9 @@ impl Runner {
     ) -> Result<bool> {
         self.entry_guard(route.edges.len()).await?;
         let until = Instant::now() + Duration::from_secs(30);
-        let plan = loop {
+        let (plan, equity) = loop {
             let e = self.market.engine.lock().await;
+            let equity = self.equity(&e);
             let plan = quantity::live_plan(
                 &route,
                 self.state.limits.amount,
@@ -1144,21 +1205,23 @@ impl Runner {
                 e.now,
             );
             drop(e);
-            if let Ok(plan) = plan {
-                break plan;
+            if let (Ok(plan), Ok(equity)) = (plan, equity) {
+                break (plan, equity);
             }
-            tokio::time::timeout_at(until.into(), self.market.changed.notified())
-                .await
-                .context("route lacks executable lot-aware plan")?;
+            let news = self.market.changed.notified();
+            if tokio::time::timeout_at(until.into(), news).await.is_err() {
+                self.log.event("entry_skipped", json!({"route":route.id,"reason":"no_executable_plan"}), true)?;
+                return Ok(false);
+            }
         };
         {
             let e = self.market.engine.lock().await;
             ensure!(
-                self.equity(&e)? - self.baseline_value()? + plan.estimate.profit
+                equity - self.baseline_value()? + plan.estimate.profit
                     > -self.state.limits.loss,
                 "estimated loss exceeds test budget"
             );
-            if self.state.phase == "live_run" && plan.estimate.bps <= e.config.min_profit_bps {
+            if self.state.phase == "live_run" && plan.estimate.bps <= self.threshold() {
                 return Ok(false);
             }
             // Model 12, every phase: no entry whose bail-out could lose more than the bound.
@@ -1193,12 +1256,11 @@ impl Runner {
         });
         self.log.save(&self.state, "opening_allocation_reserved")?;
         for (n, planned) in plan.orders.iter().enumerate() {
-            ensure!(
-                Instant::now() < self.entry_deadline,
-                "entry deadline reached during forward route"
-            );
-            self.market.healthy().await?;
-            let order = {
+            // A started route is finished or cleaned up here, also after the entry deadline or a
+            // feed reconnect: ending the session would only hold the inventory longer.
+            let order = if let Err(error) = self.market.healthy().await {
+                Err(error)
+            } else {
                 let e = self.market.engine.lock().await;
                 let input = quantity::amount(
                     &self.state.attempt.as_ref().unwrap().holdings,
@@ -1304,8 +1366,7 @@ impl Runner {
         self.finish_attempt(false).await
     }
     async fn finish_attempt(&mut self, completed: bool) -> Result<()> {
-        let e = self.market.engine.lock().await;
-        let mark = self.mark(&self.owned(), &e);
+        let mark = self.await_marks(&self.owned()).await?;
         ensure!(
             mark.all_dust
                 && mark
@@ -1508,7 +1569,8 @@ pub async fn run(args: &[String]) -> Result<()> {
                 "--amount-usdc",
                 "--loss-usdc",
                 "--duration",
-                "--routes"
+                "--routes",
+                "--rehearsal-bps"
             ]
             .contains(&args[at].as_str()),
             "unknown live option"
@@ -1522,6 +1584,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     ensure!(
         !args.iter().any(|s| s == "--residual-check") || command == "validate",
         "--residual-check requires live validate"
+    );
+    ensure!(
+        value(args, "--rehearsal-bps").is_none() || command == "run",
+        "--rehearsal-bps requires live run"
     );
     let client = Client::load(Path::new(
         &value(args, "--credentials").unwrap_or_else(|| "/run/secrets/hyperliquid.env".into()),
@@ -1541,7 +1607,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             "signer":client.signer,"role":client.user("userRole").await?["role"],
             "spot_balances":client.balances(&u).await?,"open_orders":client.user("openOrders").await?,
             "effective_spot_fee":fees["userSpotCrossRate"],"routes":required,
-            "production_started":false}))?
+            "key_authorized":client.authorized().await?,"production_started":false}))?
         );
         return Ok(());
     }
@@ -1556,7 +1622,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     );
     let dir = Path::new(ROOT).join(&session);
     if command == "reconcile" {
-        let state: State = serde_json::from_reader(File::open(dir.join("state.json"))?)?;
+        let state: State = read_json(&dir.join("state.json"))?;
         ensure!(
             [1, 2].contains(&state.format),
             "unsupported live accounting version"
@@ -1579,6 +1645,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     ensure!(
         args.iter().any(|s| s == "--allow-real-orders"),
         "real orders require explicit --allow-real-orders"
+    );
+    ensure!(
+        client.authorized().await?,
+        "this API wallet may not sign for this account"
     );
     let allowance = client.user("userRateLimit").await?;
     let remaining = allowance["nRequestsCap"]
@@ -1613,7 +1683,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         .context("another live execution owner holds this signer")?;
     let clock = Arc::new(Clock::new());
     let state = if command == "cleanup" {
-        let mut saved: State = serde_json::from_reader(File::open(dir.join("state.json"))?)?;
+        let mut saved: State = read_json(&dir.join("state.json"))?;
         ensure!(
             [1, 2].contains(&saved.format),
             "unsupported live accounting version"
@@ -1631,7 +1701,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         );
         if let Ok(prior) = std::fs::read_to_string(Path::new(ROOT).join("current.json")) {
             let prior: PathBuf = serde_json::from_str(&prior)?;
-            let old: State = serde_json::from_reader(File::open(prior.join("state.json"))?)?;
+            let old: State = read_json(&prior.join("state.json"))?;
             ensure!(
                 old.attempt.is_none()
                     && old.orders.iter().all(|o| o.applied)
@@ -1647,6 +1717,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                 .transpose()?
                 .unwrap_or(1800),
             max_actions: 32,
+            rehearsal_bps: value(args, "--rehearsal-bps").map(|v| dec(&v)).transpose()?,
         };
         ensure!(
             limits.amount >= Decimal::from(12)
@@ -1758,7 +1829,8 @@ pub async fn run(args: &[String]) -> Result<()> {
         entry_deadline,
     };
     let result = tokio::select! {result=execute(&mut runner,command,args,required)=>result,
-    _=shutdown()=>Err(anyhow::anyhow!("operator stopped live owner; forward execution stopped"))};
+    _=shutdown()=>Err(anyhow::anyhow!(OPERATOR_STOP))};
+    let mut result = result;
     if let Err(error) = &result {
         runner.state.blocked = Some(format!("{error:#}"));
         let _ = runner.log.save(&runner.state, "live_session_blocked");
@@ -1785,13 +1857,18 @@ pub async fn run(args: &[String]) -> Result<()> {
                     "{}; cleanup: {error:#}",
                     runner.state.blocked.as_deref().unwrap_or("failed")
                 ));
+            } else if error.to_string() == OPERATOR_STOP {
+                // Everything is settled and sold: the next start needs no manual cleanup.
+                runner.state.blocked = None;
+                runner.state.phase = "stopped_by_operator".into();
+                result = Ok(());
             }
             let _ = runner.log.save(&runner.state, "failure_cleanup_outcome");
         }
     }
     let e = runner.market.engine.lock().await;
     let mark = runner.mark(&runner.owned(), &e);
-    let report = json!({"diagnostic":command!="run","execution_performance_included":command=="run",
+    let report = json!({"diagnostic":command!="run","execution_performance_included":command=="run" && runner.state.limits.rehearsal_bps.is_none(),
         "state":runner.state,"inventory":mark,"cash_change_usdc":quantity::amount(&runner.state.balances,e.universe.usdc)-quantity::amount(&runner.state.baseline,e.universe.usdc),
         "inventory_adjusted_change_usdc":runner.equity(&e).ok().zip(runner.baseline_value().ok()).map(|(end,start)|end-start),
         "unresolved_exposure":runner.state.attempt.is_some() || runner.state.orders.iter().any(|o|!o.applied),
@@ -1856,10 +1933,21 @@ async fn execute(
             );
         }
         let mut eligible = BTreeMap::<String, (bool, u64)>::new();
-        while Instant::now() < r.entry_deadline {
+        let longest = r.state.allowed.iter().map(|route| route.edges.len()).max();
+        while Instant::now() < r.entry_deadline && r.action_room(longest.unwrap_or(0)) {
+            ensure!(
+                r.market.failure.lock().await.is_none(),
+                "live recording/feed failed"
+            );
+            if r.market.healthy().await.is_err() {
+                // Reconnecting with nothing held: wait, do not enter and do not end the session.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
             let choice = {
                 let e = r.market.engine.lock().await;
-                let threshold = e.config.min_profit_bps;
+                let threshold = r.threshold();
+                let floor = f64::try_from(threshold)?.min(0.0);
                 let mut choices = Vec::new();
                 for (route, s) in e
                     .routes
@@ -1867,7 +1955,7 @@ async fn execute(
                     .zip(&e.states)
                     .filter(|(route, _)| allow.contains(&route.id))
                 {
-                    let plan = if e.connected && s.net_bps.is_some_and(|bps| bps > 0.0) {
+                    let plan = if e.connected && s.net_bps.is_some_and(|bps| bps > floor) {
                         quantity::live_plan(
                             route,
                             r.state.limits.amount,
@@ -2212,6 +2300,7 @@ mod tests {
                 loss: Decimal::from(5),
                 duration_secs: 1800,
                 max_actions: 32,
+                rehearsal_bps: None,
             },
             baseline: Balances::from([(u.usdc, Decimal::from(75))]),
             baseline_value: Some(Decimal::from(75)),
@@ -2344,6 +2433,89 @@ mod tests {
         assert!(log.save(&fixture(), "intent").is_err());
         assert!(log.failed);
     }
+    fn runner(s: State, url: String) -> (Runner, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("live-recovery-{}", hyperliquid::utc_ns()));
+        std::fs::create_dir(&dir).unwrap();
+        let engine = Engine::scanner(s.config.clone(), s.universe.clone()).unwrap();
+        let market = Market {
+            engine: Arc::new(Mutex::new(engine)),
+            account: Arc::new(Mutex::new(AccountStream::default())),
+            failure: Arc::new(Mutex::new(None)),
+            stop: watch::channel(false).0,
+            handle: tokio::spawn(async { Ok(()) }),
+            changed: Arc::new(Notify::new()),
+        };
+        let r = Runner {
+            client: Client::testing(url),
+            state: s,
+            log: Evidence::open(dir.clone(), Arc::new(Clock::new())).unwrap(),
+            market,
+            _lock: File::open("/dev/null").unwrap(),
+            responses: Histogram::default(),
+            confirmations: Histogram::default(),
+            cleanup_deadline: None,
+            entry_deadline: Instant::now() + Duration::from_secs(30),
+        };
+        (r, dir)
+    }
+    #[tokio::test]
+    async fn lost_reads_and_a_trailing_read_server_do_not_end_the_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // First audit: one failed read, then balances from before the last fill. Second: current.
+        let balance = |v: &str| json!({"balances":[{"token":0,"total":v,"hold":"0"}]});
+        let replies = [json!(null), json!([]), json!([]), balance("30"), json!([]), json!([]), balance("25")];
+        let server = tokio::spawn(async move {
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                while !buf.contains(&b'}') {
+                    socket.read(&mut buf).await.unwrap();
+                }
+                let (code, body) = (if reply.is_null() { 502 } else { 200 }, reply.to_string());
+                let text = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(text.as_bytes()).await.unwrap();
+            }
+        });
+        let (mut r, dir) = runner(fixture(), url);
+        r.check_account().await.unwrap();
+        server.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn price_gone_stale_before_send_is_a_known_zero_fill() {
+        // No server: sending anything would come back as an unresolved order.
+        let (mut r, dir) = runner(fixture(), "http://127.0.0.1:1".into());
+        {
+            let mut a = r.market.account.lock().await;
+            a.connected = true;
+            a.acknowledged = ["orderUpdates", "userFills", "spotState"].map(String::from).into();
+        }
+        let mut order = plan(&priced_engine()).orders[0].clone();
+        assert!(order.source.is_some());
+        r.state.config.quote_age_ms = 0;
+        order.budget = Decimal::from(50);
+        let i = r.submit(order, false, false).await.unwrap();
+        let o = &r.state.orders[i];
+        assert!(o.applied && o.response.is_none() && o.terminal.as_deref() == Some(NOT_SENT));
+        assert_eq!(r.state.actions, 1, "an unsent order uses no action");
+        assert!(!r.resolve(i).await.unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn missing_marks_are_waited_for() {
+        let (r, dir) = runner(fixture(), "http://127.0.0.1:1".into());
+        let hype = Balances::from([(150, dec("0.02").unwrap())]);
+        let (engine, changed) = (r.market.engine.clone(), r.market.changed.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            *engine.lock().await = priced_engine();
+            changed.notify_one();
+        });
+        assert!(!r.await_marks(&hype).await.unwrap().all_dust);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     async fn recovered_fill(partial: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut s = fixture();
@@ -2423,32 +2595,7 @@ mod tests {
             }
             kinds
         });
-        let dir = std::env::temp_dir().join(format!("live-recovery-{}", hyperliquid::utc_ns()));
-        std::fs::create_dir(&dir).unwrap();
-        let clock = Arc::new(Clock::new());
-        let engine = Arc::new(Mutex::new(
-            Engine::scanner(s.config.clone(), s.universe.clone()).unwrap(),
-        ));
-        let (stop, _) = watch::channel(false);
-        let market = Market {
-            engine,
-            account: Arc::new(Mutex::new(AccountStream::default())),
-            failure: Arc::new(Mutex::new(None)),
-            stop,
-            handle: tokio::spawn(async { Ok(()) }),
-            changed: Arc::new(Notify::new()),
-        };
-        let mut r = Runner {
-            client: Client::testing(url),
-            state: s,
-            log: Evidence::open(dir.clone(), clock).unwrap(),
-            market,
-            _lock: File::open("/dev/null").unwrap(),
-            responses: Histogram::default(),
-            confirmations: Histogram::default(),
-            cleanup_deadline: None,
-            entry_deadline: Instant::now() + Duration::from_secs(30),
-        };
+        let (mut r, dir) = runner(s, url);
         assert_eq!(r.resolve(0).await.unwrap(), !partial);
         assert_eq!(
             r.confirmations.count, 0,
