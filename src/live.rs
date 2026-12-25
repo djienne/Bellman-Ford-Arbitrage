@@ -41,9 +41,6 @@ impl std::fmt::Display for Halt {
 impl std::error::Error for Halt {}
 /// The systemd unit does not restart on this exit status (vps.py).
 const HALTED: i32 = 3;
-fn halted(root: &Path) -> bool {
-    root.join("halt.json").exists()
-}
 /// The first equity of the UTC day, kept across restarts: a crash or a new session must not
 /// hand out a fresh loss allowance.
 fn day_equity(root: &Path, now_ms: u64, equity: Decimal) -> Result<Decimal> {
@@ -1647,7 +1644,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     let serve = command == "serve";
     let mut interrupted = None;
     if serve {
-        if halted(Path::new(ROOT)) {
+        if Path::new(ROOT).join("halt.json").exists() {
             eprintln!("Halted: read {ROOT}/halt.json, then remove it to trade again.");
             std::process::exit(HALTED);
         }

@@ -2,7 +2,7 @@
 
 This is an **arbitrage opportunity screener and paper trader** for Hyperliquid spot markets, built on the **Bellman–Ford** view of currency arbitrage: tokens are graph nodes, every market is a pair of directed edges weighted by `−ln(rate × (1 − fee))`, and a round trip that ends with more than it started with is a **negative-weight cycle**. It watches the public WebSocket feed, finds fee-positive conversion cycles of 3–6 trades (e.g. `USDC → HYPE → USDT0 → USDC`), and simulates execution using observed books, assumed latency, lot sizes and modeled fees.
 
-**Paper by default.** Continuous collection needs no credentials and sends no orders. An optional live feature provides explicitly armed, bounded spot execution tests and finite live sessions. Production live trading is disabled; the continuous service remains the paper screener.
+**Paper by default.** The build and the service on this PC need no credentials and send no orders. An optional build feature trades one real, dedicated spot account with small, bounded loops: by hand, or non-stop on the Tokyo VPS ([real orders](#real-orders)).
 
 > **Paper model 12 (format 13):** one bound, `max_bailout_loss_bps` (default 100), on the two paths that sold held inventory at any price. (1) *Entry:* skipped when selling the holdings after any leg but the last, at the direct T/USDC top bid net of the fee, would lose more than the bound; no fresh bid, or under one lot, counts as a total loss. `reserved` records the figure as `bailout_loss_bps`. (2) *Later legs:* a leg re-priced further than the bound from its planned limit is not sent (`order_rejected`, reason `planned_price_moved`); cleanup sells the holding direct. Limits: the entry bound is checked once, at decision time, on the top bid only; cleanup itself is unchanged; thin-market routes are skipped whether they would have won or lost. Same epoch and accounts, but fix-forward: the model-11 build cannot resume a format-13 run. Older formats replay unchanged; `replay --local-timing --execution-model 12` gives the counterfactual and also prints `reserved` and `order_rejected`. Incidents and evidence: [validation](DOCS/VALIDATION.md#paper-model-12-bounded-bail-out--4-december-2026).
 >
@@ -173,12 +173,12 @@ Review coverage after 24 hours, and accumulate at least seven **healthy** record
 
 `vps.py` deploys the paper bot to a Linux server as a systemd unit and brings its recordings home (`deploy`, `status`, `logs`, `pull`, `live ...`; see its header). The binary is taken from the image built and tested here; nothing compiles on the server. Without `HL_PUBLIC_WS` the bot connects to Hyperliquid directly and records raw frames, so those runs replay with no archive.
 
-**Running since 2026-12-05 05:54 UTC** on XEMM's Tokyo server as `bellman-paper`: the validated model-12 build (`python vps.py deploy bellman-hyperliquid:model12`), no credentials. Since 10:41 UTC its accounts use timing measured on that server, under epoch `tokyo-measured-2026-12`: arrival 650 / 700 / 750 ms, confirmation and account-check delays sampled from real orders (`vps.py`, `TOKYO_*`). Hyperliquid matches an order about 0.5 s after it is sent, so the built-in 100 / 250 / 500 ms grid was optimistic; the accounts on this PC still use it. The PC service keeps running; the two are separate experiments with separate accounts.
+**`bellman-paper` ran there from 2026-12-05 to 2026-12-25**, when it was stopped to make room for `bellman-live` ([real orders](#real-orders)); its accounts are kept. It uses timing measured on that server (epoch `tokyo-measured-2026-12`): arrival 650 / 700 / 750 ms, confirmation and account-check delays sampled from real orders (`vps.py`, `TOKYO_*`). Hyperliquid matches an order about 0.5 s after it is sent, so the built-in 100 / 250 / 500 ms grid of the PC accounts is optimistic. The PC service is a separate experiment with its own accounts.
 
-- **Shared address.** Hyperliquid allows one IP 10 WebSocket connections. XEMM's units hold 7 and this bot 1, so 8 of 10; the user accepted that for the paper bot only. A real-order session would make 9: every `vps.py live` action still refuses that host and needs `BELLMAN_HOST=user@ip` (another server or address) in `freqtrade/VPS/vps.env`.
-- **If XEMM's Hyperliquid reconnects fail while Hyperliquid itself is up** (a rate-limit rejection, or the live bot's Hyperliquid book missing for seconds with no 5xx or timeout lines around it; the dry runs read Hyperliquid from their own simulated venue on loopback, so their gaps do not count): `systemctl disable --now bellman-paper`. An exchange outage looks different: 502s everywhere, and this PC's hub loses its feeds at the same second (2026-12-05 08:39 UTC, two minutes; the bot was not the cause).
+- **Shared address.** Hyperliquid allows one IP 10 WebSocket connections. XEMM's units hold 7 and one bellman unit 1, so 8 of 10, which the user accepted. Paper and live units exclude each other; never add a ninth.
+- **If XEMM's Hyperliquid reconnects fail while Hyperliquid itself is up** (a rate-limit rejection, or the live bot's Hyperliquid book missing for seconds with no 5xx or timeout lines around it; the dry runs read Hyperliquid from their own simulated venue on loopback, so their gaps do not count): `python vps.py live stop` (sells first), or `systemctl disable --now bellman-paper`. An exchange outage looks different: 502s everywhere, and this PC's hub loses its feeds at the same second (2026-12-05 08:39 UTC, two minutes; the bot was not the cause).
 - **Disk.** Recordings on the server are capped at 3 GiB and the unit restarts itself every day (the cap is a running total that only a restart recomputes). If the pull does not run for about 3 days the bot blocks itself at the cap, and the next pull clears the block and restarts it. The scheduled task "Bellman Tokyo pull" runs `python vps.py pull` daily: closed files are copied to `runs-tokyo/`, checked by SHA-256, and finished runs are then deleted from the server. `runs-tokyo/` is kept under 30 GB, oldest first.
-- **Daily look:** `python vps.py status`, or `python check.py` in `freqtrade/VPS`.
+- **Daily look:** `python vps.py live status` (real) or `python vps.py status` (paper), or `python check.py` in `freqtrade/VPS`. The daily pull brings both home.
 
 See [validation](DOCS/VALIDATION.md#real-order-guards-and-the-tokyo-vps--5-december-2026).
 
@@ -191,6 +191,7 @@ See [validation](DOCS/VALIDATION.md#real-order-guards-and-the-tokyo-vps--5-decem
 | `src/book.rs`, `src/hyperliquid.rs` | BBO/L2 parsing and validation; WebSocket transport and clocks |
 | `src/engine.rs`, `src/paper.rs`, `src/quantity.rs` | cold evaluator, paper accounts, Decimal IOC accounting |
 | `src/journal.rs` | recording, checkpoints, recovery and replay |
+| `src/live.rs`, `src/live_client.rs`, `src/hl_sign.rs` | real orders: sessions and recovery, exchange client, signing (`live` feature only) |
 | `src/config.rs`, `config.toml` | configuration |
 | `tests/` | research checks and the zero-allocation hot benchmark |
 | `DOCS/` | [`PRD.md`](DOCS/PRD.md) (current spec), [`VALIDATION.md`](DOCS/VALIDATION.md) (dated measurements), historical plans and supplied research references |
@@ -202,40 +203,40 @@ The executable keeps its historical name, `bellman-arb`.
 
 [Spot metadata](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/spot) · [WebSocket subscriptions](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions) · [Fees](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees) · [Tick and lot size](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size) · [Order constraints](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses)
 
-## Bounded real spot execution
+## Real orders
 
-The default build excludes signing. Build the optional feature explicitly for one-off tests:
+**These commands trade real money on mainnet.** The key is `../HYPERLIQUID_KEYS/bellman_ford.env`: a sub-account and an API wallet of its own, because Hyperliquid numbers orders per key and two bots on one key collide. Never use it from two hosts at once; the owner lock is per host. The default build cannot sign.
+
+**Non-stop, on the Tokyo VPS** (service `bellman-live`, in the place of `bellman-paper`):
+
+```powershell
+python vps.py live build; python vps.py live creds          # after a code or key change
+python vps.py live start --allow-real-orders
+python vps.py live status                                    # also: logs, stop (sells first), resume (after a halt)
+```
+
+`live serve` runs one session per UTC day over all routes, 50 USDC per loop, at the configured `min_profit_bps`. After a crash it first settles and sells what the interrupted session held. It halts, and stays off until `resume`, after losing 5 USDC since the first equity of the UTC day (counted over restarts), or on foreign orders or fills, an unexplained balance change or too little USDC.
+
+**By hand, on this PC:**
 
 ```powershell
 docker build --build-arg FEATURES=live -t bellman-hyperliquid:live .   # never the paper service's :local tag
 $live = 'run','--rm','--init','--stop-timeout','150','--cpus','1','--memory','512m','-v',"$PWD/runs/live:/app/runs/live",'-v',"$PWD/../HYPERLIQUID_KEYS/bellman_ford.env:/run/secrets/hyperliquid.env:ro",'bellman-hyperliquid:live','live'
-docker @live check
-docker @live validate --session spot-live-ID --allow-real-orders
-docker @live run --session auto-ID --allow-real-orders --routes '107B>207S>166S,107S>150B>255B' --amount-usdc 50 --loss-usdc 3 --duration 75 --rehearsal-bps -60
+docker @live check                                                     # read-only
+docker @live validate --session ID --allow-real-orders                 # post-only, zero fill, two triangles, lost reply, stop while holding leg 1
+docker @live validate --residual-check --session ID --allow-real-orders # sells one extra lot through the cleanup path
+docker @live run --session ID --allow-real-orders --routes all --amount-usdc 50 --loss-usdc 3 --duration 75 --rehearsal-bps -60
+docker @live cleanup --session ID --allow-real-orders                  # after a crash or a blocked session; `reconcile` only looks
 ```
 
-`--rehearsal-bps` makes `live run` enter loops from that estimate up, losing ones included, so the automatic path can be tested without waiting days for a real opportunity. Without it the configured `min_profit_bps` applies.
+`--rehearsal-bps` enters loops from that estimate up, losing ones included, to test the automatic path without waiting for an opportunity. Limits: 12 to 50 USDC per loop, 5 USDC loss, 1,800 s, 32 orders, a new ID each time. The loss stop cannot guarantee the final loss.
 
-**Use a dedicated subaccount and its own API wallet (`../HYPERLIQUID_KEYS/bellman_ford.env`, since 2026-12-25).** Until 2026-12-05 this project's key file was XEMM's, and XEMM's live bot trades with that key on the Tokyo VPS. Hyperliquid numbers orders per key, so a session sharing it would collide with real orders; the old "XEMM inactive" proof only looked at Docker on this PC and was removed. The old file is kept as `hyperliquid.shared-with-xemm.env` and must not be used for orders. `vps.py live creds` refuses a file holding XEMM's wallet or key.
+**How an attempt works**
 
-**Model-12 guards on real orders (2026-12-05).** A real entry is skipped when its bail-out figure (`bailout_loss_bps` on `entry_plan`) exceeds `max_bailout_loss_bps`, in every mode (`entry_skipped`, reason `bailout_loss_bound`). Sub-lot remainders are valued at the bid there, as live accounting marks them; counted as lost, one HYPE lot (~170 bps of 50 USDC) would block every small entry. A later leg re-priced further than the bound from its plan is not sent (`order_rejected`, reason `planned_price_moved`) and the attempt unwinds; before, only buys were held to the plan. Cleanup now waits out a feed reconnect inside its 120-second deadline instead of ending the session with inventory held. Tested with real orders on 2026-12-25 ([results](DOCS/VALIDATION.md)).
+- *Entry:* the estimate must exceed the threshold and the bail-out loss (`bailout_loss_bps`) stay within `max_bailout_loss_bps`. Leftover inventory it uses up is charged. A new sub-lot remainder is valued at the bid: 0.71 HYPE delivers 0.7095 after the fee, so 0.0095 stays, ~140 bps of 50 USDC; counted as lost, as paper does, no small loop would qualify.
+- *Legs:* each is an IOC funded only by confirmed fills. The intent is on disk before it is sent, and no order is ever sent twice: an unknown outcome is settled by its ID. A leg whose book has aged or moved past the bound is not sent.
+- *Failure:* every remaining whole lot is sold to USDC (`FrontendMarket`, 50 bps limit, two orders per token, 120 s; a recovery starts with a fresh budget). Sub-lot remainders stay in the account and are used by later loops.
+- *What ends a session:* reads are repeated and reconnects, missing marks or a trailing read server are waited out. A storage failure stops all inventory orders. SIGTERM sells first.
+- *Evidence:* `runs/live/<session>/` holds intents, replies, fills, balances and the market tape (`replay --verify` works on it).
 
-**What ends a session, and what does not (2026-12-25).** Reads are repeated up to three times; orders never are. A feed reconnect, a briefly missing mark, a trailing read server or a price that goes stale during the durable write no longer ends a session: the bot waits, or sells what it holds and continues. SIGTERM sells the inventory and leaves the session unblocked. After a crash, run `live cleanup --session ID --allow-real-orders`: it finds out what the last order did and sells the rest.
-
-Use a fresh ID once. Reusing it cannot fund another account or repeat validation. Credentials stay local, ignored and mounted read-only; they are absent from the continuous service. These commands operate on **mainnet real money**, even though the chosen subaccount is used for testing. The sibling connector is reference code only.
-
-Live accounting version 2 pools confirmed strategy leftovers, sizes intermediate buys backward from downstream lots, and includes opening non-USDC inventory in the loss baseline. Live ranking uses the same plan as execution; selling old inventory is not counted as new arbitrage profit. Paper formats 1–4 keep their recorded assumptions. Cleanup sells every remaining whole lot directly to USDC using `FrontendMarket` with the existing 50-bps limit; its sub-$10 exception is restricted to confirmed-inventory sells. Each token gets at most two cleanup submissions, with a durable 120-second deadline and no retry of unknown orders. Only confirmed sub-lot balances may remain, marked separately at fresh bids. Their dollar value depends on the token's lot size, not a fixed dust allowance.
-
-The targeted residual check deliberately retains one extra HYPE lot from the second triangle's closing IOC, then immediately sells it through the cleanup path. It does not repeat the earlier interrupted-first-leg test. A failed cleanup blocks further testing. No extra purchases are made just to dispose of sub-lot dust.
-
-Validation permits 50-USDC opening allocations, a 5-USDC session loss stop, 32 signed actions with cleanup reserves, two attempts per required triangle and a 30-minute entry deadline. Both modes test `USDC → HYPE → USDT0 → USDC` and `USDC → USDE → HYPE → USDC`. Omitting `--residual-check` selects the original comprehensive test: cancellation, zero-fill IOC, lost acknowledgement and a deliberate exit while holding the first leg. Inspect that session with `live reconcile --session ID`, then explicitly invoke `live cleanup --session ID --allow-real-orders` with the same read-only credential mount. Forced tests are execution diagnostics, not profitable-arbitrage evidence; the loss stop cannot guarantee final loss.
-
-Real legs use actual confirmed fills, fee tokens and reconciled spot balances, without simulated latency. Live estimates read `userSpotCrossRate` and the configured market adjustments; fill fees are authoritative. Unknown orders are reconciled by their original IDs and never resent. Version-2 cleanup permits two submissions per token within a durable 120-second deadline; legacy sessions retain their reverse-path recovery. Confirmed sub-lot residuals remain inventory; marks use fresh direct-USDC bids and are never spendable. Unknown marks or remaining whole lots block new trading. A per-signer file lock prevents duplicate owners on one host; it cannot see another host. Foreign orders, fills or unexplained balance changes block new trading.
-
-Evidence is separate in `runs/live/<session>/`: durable intents, responses, actual fills, balance checkpoints and an observer-only public/account tape. Its tape can be verified with ordinary `replay --verify`; it cannot create counterfactual paper accounts. Live recovery never advances an old forward route automatically. Storage failure stops inventory orders; only cancellation of this session's resting orders is attempted without a durable intent, leaving recovery explicitly unresolved.
-
-**Non-stop real orders: `live serve`, run on the Tokyo VPS by the `bellman-live` service** (`python vps.py live start --allow-real-orders`; `live status`, `live logs`, `live stop`). It takes the place of `bellman-paper`, never a ninth Hyperliquid connection. One session per UTC day, all routes, 50 USDC per loop. It halts after losing 5 USDC since the first equity of the UTC day, counted over restarts, and also on foreign orders or fills, an unexplained balance change or too little USDC. A halt sells first, writes `runs/live/halt.json` and stays off until `live resume`. After a crash it finishes the interrupted session before trading again. Do not use its key from the PC while it runs: the owner lock is per host.
-
-`live_plan` values a new sub-lot remainder at the bid. Buying 0.71 HYPE delivers 0.7095 after the fee, so 0.70 is sold and 0.0095 HYPE stays, ~140 bps of 50 USDC. Counted as lost, as paper does, no small loop would qualify.
-
-`live run` is available for a future **explicitly authorized finite session**, requiring `--session`, `--allow-real-orders`, `--routes`, `--amount-usdc`, `--loss-usdc` and `--duration`. It retains the five-bps cash threshold and route ranking, with one real account and one attempt per eligibility episode. Size is bounded to 12–50 USDC, loss stop to at most 5 USDC and duration to at most 1,800 seconds. It is not installed as a service and is not started by Compose. The public screener and its three paper accounts continue independently.
+Test results: [validation](DOCS/VALIDATION.md#real-orders-from-this-pc-with-faults--25-december-2026).
