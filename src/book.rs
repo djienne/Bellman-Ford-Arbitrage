@@ -170,7 +170,7 @@ impl Book {
         self.reason = None;
         true
     }
-    fn latest(&self) -> Option<&Observation> {
+    pub fn latest(&self) -> Option<&Observation> {
         match (&self.bbo, &self.depth) {
             (Some(a), Some(b)) => Some(
                 if (a.exchange_ms, a.available_ns) > (b.exchange_ms, b.available_ns) {

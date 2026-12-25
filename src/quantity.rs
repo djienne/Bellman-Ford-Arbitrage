@@ -351,6 +351,9 @@ pub struct LivePlan {
     /// Model 12, set by the entry decision.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bailout_loss_bps: Option<Decimal>,
+    /// Real orders only: value of the new sub-lot remainders, already in `estimate.profit`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub residual_credit: Option<Decimal>,
 }
 
 fn buy_to_receive(net: Decimal, fee: Decimal, dp: u32, atomic_dp: u32) -> Result<Decimal> {
@@ -382,6 +385,25 @@ pub fn live_plan(
     let mut plan = pooled_plan(route, start, carry, books, u, cfg, now, None, 4)?;
     // Real orders get the model-12 figure too; the callers compare it with the bound.
     plan.bailout_loss_bps = Some(bailout_loss_bps(&plan, books, u, cfg, now, None, true));
+    // A loop through HYPE leaves almost one 0.01 lot, because the fee is taken in HYPE. That is
+    // ~140 bps of 50 USDC: counted as lost, no small loop would ever qualify (2026-12-25: none in
+    // 7 minutes at a -60 bps threshold, once the account held no HYPE dust to fill the gap). The
+    // account keeps it, the next loops use it, and the loss stop marks it at the bid too.
+    let credit = plan
+        .estimate
+        .residual
+        .iter()
+        .filter(|(t, q)| **q < Decimal::new(1, u.tokens[t].sz_decimals))
+        .filter_map(|(&t, &q)| {
+            let e = direct_sell(t, u)?;
+            let bid = books[e.market].top(now, cfg)?.levels[0].first()?.px;
+            let gained = (q - amount(carry, t)).max(Decimal::ZERO);
+            Some(gained * bid * (Decimal::ONE - u.markets[e.market].fee))
+        })
+        .sum::<Decimal>();
+    plan.residual_credit = Some(credit);
+    plan.estimate.profit += credit;
+    plan.estimate.bps = div(plan.estimate.profit, start)? * Decimal::from(10000);
     Ok(plan)
 }
 
@@ -522,6 +544,7 @@ pub fn pooled_plan(
             execution_sources: Some(sources),
         },
         bailout_loss_bps: None,
+        residual_credit: None,
     })
 }
 

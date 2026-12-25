@@ -30,6 +30,55 @@ fn utc_ms() -> u64 {
     hyperliquid::utc_ns() / 1_000_000
 }
 
+/// Trading must not resume without a person: `serve` writes halt.json and exits with HALTED.
+#[derive(Debug)]
+struct Halt(&'static str);
+impl std::fmt::Display for Halt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Halt {}
+/// The systemd unit does not restart on this exit status (vps.py).
+const HALTED: i32 = 3;
+fn halted(root: &Path) -> bool {
+    root.join("halt.json").exists()
+}
+/// The first equity of the UTC day, kept across restarts: a crash or a new session must not
+/// hand out a fresh loss allowance.
+fn day_equity(root: &Path, now_ms: u64, equity: Decimal) -> Result<Decimal> {
+    let (path, day) = (root.join("day.json"), now_ms / 86_400_000);
+    if path.exists() {
+        let (saved, start): (u64, Decimal) = read_json(&path)?;
+        if saved == day {
+            return Ok(start);
+        }
+    }
+    journal::write_json(&path, &(day, equity))?;
+    Ok(equity)
+}
+/// Keeps the newest market tapes within `cap`; the order records always stay. `vps.py live pull`
+/// normally takes them home long before that.
+fn prune_tapes(root: &Path, cap: u64) -> Result<()> {
+    let mut tapes = vec![];
+    for entry in std::fs::read_dir(root)? {
+        let tape = entry?.path().join("market");
+        if tape.is_dir() {
+            tapes.push((std::fs::metadata(&tape)?.modified()?, journal::size(&tape)?, tape));
+        }
+    }
+    tapes.sort();
+    let mut total: u64 = tapes.iter().map(|t| t.1).sum();
+    for (_, bytes, tape) in tapes {
+        if total <= cap {
+            break;
+        }
+        eprintln!("Removing the old market tape {} ({bytes} bytes)", tape.display());
+        std::fs::remove_dir_all(&tape)?;
+        total -= bytes;
+    }
+    Ok(())
+}
 /// In one read: serde reads an unbuffered file byte by byte, which took 40 s for a 200 KB
 /// state.json on a Docker Desktop bind mount, also before a cleanup.
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
@@ -45,6 +94,9 @@ struct Limits {
     /// Rehearsal of the automatic mode: enter loops from this estimate up, losing ones included.
     #[serde(default)]
     rehearsal_bps: Option<Decimal>,
+    /// `serve`: the loss stop counts from the first equity of the UTC day, over all sessions.
+    #[serde(default)]
+    daily_loss: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Sent {
@@ -550,7 +602,7 @@ impl Runner {
     fn mark(&self, balances: &Balances, e: &Engine) -> quantity::InventoryMark {
         let mut m = inventory(balances, &self.state.allowed, e);
         if self.state.format >= 2 {
-            m.all_dust = m.indicative_usdc.is_some();
+            let mut total = Some(Decimal::ZERO);
             for row in &mut m.marks {
                 let token = row["token"].as_u64().unwrap() as u32;
                 let lot = Decimal::new(1, e.universe.tokens[&token].sz_decimals);
@@ -564,8 +616,21 @@ impl Runner {
                 }
                 .into();
                 row["untradeable_dust"] = sub_lot.into();
+                let mut value = row["indicative_usdc"].as_str().and_then(|v| dec(v).ok());
+                if value.is_none() && sub_lot {
+                    // Less than one lot cannot be sold anyway: a quiet market's last bid will do.
+                    // Waiting for a fresh one could stop trading over a fraction of a cent.
+                    let bid = quantity::direct_sell(token, &e.universe)
+                        .and_then(|edge| e.books[edge.market].latest()?.levels[0].first());
+                    value = Some(bid.map_or(Decimal::ZERO, |b| b.px * qty));
+                    row["indicative_usdc"] = json!(value);
+                }
+                total = total.zip(value).map(|(a, b)| a + b);
                 m.all_dust &= sub_lot;
             }
+            m.indicative_usdc = total;
+            m.all_dust = total.is_some()
+                && m.marks.iter().all(|row| row["untradeable_dust"] == true);
         }
         m
     }
@@ -649,7 +714,7 @@ impl Runner {
                 .context("open orders response")?
                 .iter()
                 .all(|o| o["cloid"].as_str().is_some_and(|c| own.contains(c))),
-            "foreign open order"
+            Halt("foreign open order")
         );
         let recent = self.client.fills(self.state.created_ms).await?;
         let oids: BTreeSet<_> = self.state.orders.iter().filter_map(|o| o.oid).collect();
@@ -658,7 +723,7 @@ impl Runner {
                 .iter()
                 .all(|f| f["oid"].as_u64().is_some_and(|oid| oids.contains(&oid))
                     || f["cloid"].as_str().is_some_and(|c| own.contains(c))),
-            "foreign fill"
+            Halt("foreign fill")
         );
         let actual = self.client.balances(&self.state.universe).await?;
         self.log.event(
@@ -668,7 +733,7 @@ impl Runner {
         )?;
         ensure!(
             same_balances(&actual, &self.state.balances, &self.state.universe),
-            "unexplained live token balance change"
+            Halt("unexplained live token balance change")
         );
         self.log
             .event("balance_reconciled", json!({"balances":actual}), true)?;
@@ -681,7 +746,7 @@ impl Runner {
             "live account blocked/busy"
         );
         ensure!(
-            Instant::now() < self.entry_deadline,
+            Instant::now() < self.entry_deadline || self.state.phase == "live_run",
             "session entry deadline reached"
         );
         ensure!(
@@ -700,11 +765,11 @@ impl Runner {
             - self.baseline_value()?;
         ensure!(
             change > -self.state.limits.loss,
-            "session loss stop reached"
+            Halt("loss stop reached")
         );
         ensure!(
             quantity::amount(&self.state.balances, e.universe.usdc) >= self.state.limits.amount,
-            "insufficient free USDC"
+            Halt("insufficient free USDC")
         );
         Ok(())
     }
@@ -1042,7 +1107,9 @@ impl Runner {
                 }
             }
             if use_rest {
-                next_rest = Instant::now() + Duration::from_secs(2);
+                // Inventory is held meanwhile, so ask often at first; then spare the shared address.
+                let soon = began.elapsed() < Duration::from_secs(3);
+                next_rest = Instant::now() + Duration::from_millis(if soon { 300 } else { 2000 });
             }
             let news = self.market.changed.notified();
             let _ = tokio::time::timeout(Duration::from_millis(200), news).await;
@@ -1051,6 +1118,21 @@ impl Runner {
             "order {} remains unresolved; no resubmission",
             self.state.orders[i].cloid
         )
+    }
+    /// A minute summary for `vps.py live status` and fleet_health.
+    async fn write_status(&self) -> Result<()> {
+        let e = self.market.engine.lock().await;
+        let equity = self.equity(&e).ok();
+        let (connected, books) = (e.connected, e.stats.accepted_books);
+        drop(e);
+        let s = &self.state;
+        let status = json!({"utc_ms":utc_ms(),"session":s.session,"equity_usdc":equity,
+            "change_usdc":equity.zip(s.baseline_value).map(|(now, start)| now - start),
+            "loss_stop_usdc":s.limits.loss,"amount_usdc":s.limits.amount,"connected":connected,
+            "accepted_books":books,"orders":s.orders.len(),
+            "attempts":s.route_attempts.values().sum::<u32>(),
+            "completed":s.completed_routes.values().sum::<u32>()});
+        journal::write_json(&Path::new(ROOT).join("status.json"), &status)
     }
     async fn establish_baseline(&mut self) -> Result<()> {
         if self.state.format < 2 || self.state.baseline_value.is_some() {
@@ -1063,9 +1145,13 @@ impl Runner {
                 let mark = self.mark(&self.owned(), &e);
                 ensure!(
                     mark.all_dust,
-                    "opening whole-lot inventory requires explicit reconciliation"
+                    Halt("opening whole-lot inventory requires explicit reconciliation")
                 );
-                self.state.baseline_value = Some(value);
+                self.state.baseline_value = Some(if self.state.limits.daily_loss {
+                    day_equity(Path::new(ROOT), utc_ms(), value)?
+                } else {
+                    value
+                });
                 self.log.event(
                     "opening_inventory_marks",
                     json!({"equity_usdc":value,"inventory":mark}),
@@ -1551,11 +1637,32 @@ pub async fn run(args: &[String]) -> Result<()> {
     let command = args
         .first()
         .map(String::as_str)
-        .context("live commands: check, validate, reconcile, cleanup, run")?;
+        .context("live commands: check, validate, reconcile, cleanup, run, serve")?;
     ensure!(
-        ["check", "validate", "reconcile", "cleanup", "run"].contains(&command),
+        ["check", "validate", "reconcile", "cleanup", "run", "serve"].contains(&command),
         "unknown live command"
     );
+    // `serve` is one `run` session until the next UTC midnight, or the cleanup of an interrupted
+    // one. The service manager starts it again after either.
+    let serve = command == "serve";
+    let mut interrupted = None;
+    if serve {
+        if halted(Path::new(ROOT)) {
+            eprintln!("Halted: read {ROOT}/halt.json, then remove it to trade again.");
+            std::process::exit(HALTED);
+        }
+        if let Ok(dir) = read_json::<PathBuf>(&Path::new(ROOT).join("current.json")) {
+            let old: State = read_json(&dir.join("state.json"))?;
+            if old.attempt.is_some() || old.orders.iter().any(|o| !o.applied) {
+                interrupted = Some(old.session);
+            }
+        }
+    }
+    let command = match (serve, &interrupted) {
+        (true, Some(_)) => "cleanup",
+        (true, None) => "run",
+        _ => command,
+    };
     let mut at = 1;
     while at < args.len() {
         if ["--allow-real-orders", "--residual-check"].contains(&args[at].as_str()) {
@@ -1586,7 +1693,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         "--residual-check requires live validate"
     );
     ensure!(
-        value(args, "--rehearsal-bps").is_none() || command == "run",
+        value(args, "--rehearsal-bps").is_none() || command == "run" || serve,
         "--rehearsal-bps requires live run"
     );
     let client = Client::load(Path::new(
@@ -1611,7 +1718,11 @@ pub async fn run(args: &[String]) -> Result<()> {
         );
         return Ok(());
     }
-    let session = value(args, "--session").context("live session ID required")?;
+    let session = if serve {
+        interrupted.unwrap_or_else(|| format!("auto-{}", utc_ms() / 1000))
+    } else {
+        value(args, "--session").context("live session ID required")?
+    };
     ensure!(
         !session.is_empty()
             && session.len() <= 64
@@ -1693,6 +1804,13 @@ pub async fn run(args: &[String]) -> Result<()> {
             "cleanup session identity mismatch"
         );
         saved.remap(&u)?;
+        // Each recovery gets its own time and order budget: the first one may have run out while
+        // the exchange or the network was down, and the inventory must still be sold.
+        saved.limits.max_actions = saved.actions + 32;
+        if let Some(a) = &mut saved.attempt {
+            a.cleanup_until_ms = None;
+            a.cleanup_counts.clear();
+        }
         saved
     } else {
         ensure!(
@@ -1705,18 +1823,23 @@ pub async fn run(args: &[String]) -> Result<()> {
             ensure!(
                 old.attempt.is_none()
                     && old.orders.iter().all(|o| o.applied)
-                    && old.blocked.is_none(),
+                    && (serve || old.blocked.is_none()),
                 "prior live session unresolved"
             );
         }
         let limits = Limits {
             amount: dec(&value(args, "--amount-usdc").unwrap_or_else(|| "50".into()))?,
             loss: dec(&value(args, "--loss-usdc").unwrap_or_else(|| "5".into()))?,
-            duration_secs: value(args, "--duration")
-                .map(|v| v.parse())
-                .transpose()?
-                .unwrap_or(1800),
-            max_actions: 32,
+            duration_secs: if serve {
+                86_400 - utc_ms() / 1000 % 86_400
+            } else {
+                value(args, "--duration")
+                    .map(|v| v.parse())
+                    .transpose()?
+                    .unwrap_or(1800)
+            },
+            max_actions: if serve { 500 } else { 32 },
+            daily_loss: serve,
             rehearsal_bps: value(args, "--rehearsal-bps").map(|v| dec(&v)).transpose()?,
         };
         ensure!(
@@ -1724,21 +1847,21 @@ pub async fn run(args: &[String]) -> Result<()> {
                 && limits.amount <= Decimal::from(50)
                 && limits.loss > Decimal::ZERO
                 && limits.loss <= Decimal::from(5)
-                && (1..=1800).contains(&limits.duration_secs),
+                && (1..=if serve { 86_400 } else { 1800 }).contains(&limits.duration_secs),
             "live limits exceed authorized bounds"
         );
         if command == "run" {
             ensure!(
                 ["--amount-usdc", "--loss-usdc", "--duration", "--routes"]
                     .iter()
-                    .all(|k| value(args, k).is_some()),
+                    .all(|k| value(args, k).is_some() || (serve && *k == "--duration")),
                 "live run requires explicit finite limits and route allowlist"
             );
         }
         let balances = client.balances(&u).await?;
         ensure!(
             quantity::amount(&balances, u.usdc) >= limits.amount + Decimal::from(10),
-            "insufficient spot test funding"
+            Halt("insufficient spot test funding")
         );
         ensure!(
             client
@@ -1760,17 +1883,16 @@ pub async fn run(args: &[String]) -> Result<()> {
         );
         std::fs::create_dir(&dir)?;
         let allowed = if command == "run" {
-            let ids: BTreeSet<_> = value(args, "--routes")
-                .unwrap()
-                .split(',')
-                .map(str::to_owned)
-                .collect();
             let all = u.routes(&cfg)?;
+            let names = value(args, "--routes").unwrap();
+            let ids: BTreeSet<_> = names.split(',').collect();
             ensure!(
-                ids.iter().all(|id| all.iter().any(|r| &r.id == id)),
+                names == "all" || ids.iter().all(|id| all.iter().any(|r| r.id == *id)),
                 "unknown live route allowlist"
             );
-            all.into_iter().filter(|r| ids.contains(&r.id)).collect()
+            all.into_iter()
+                .filter(|r| names == "all" || ids.contains(r.id.as_str()))
+                .collect()
         } else {
             required.to_vec()
         };
@@ -1803,6 +1925,9 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
     };
     cfg.amounts_usdc = vec![state.limits.amount];
+    if serve {
+        prune_tapes(Path::new(ROOT), cfg.record_limit_bytes)?;
+    }
     let mut log = Evidence::open(dir.clone(), clock.clone())?;
     log.event("live_preflight",json!({"reference_connector":REFERENCE,"fees":fees,"cpu_quota":cpu(),"source_version":std::fs::read_to_string("SOURCE_SHA256").ok()}),true)?;
     log.save(&state, "session_checkpoint")?;
@@ -1866,12 +1991,14 @@ pub async fn run(args: &[String]) -> Result<()> {
             let _ = runner.log.save(&runner.state, "failure_cleanup_outcome");
         }
     }
+    let unresolved =
+        runner.state.attempt.is_some() || runner.state.orders.iter().any(|o| !o.applied);
     let e = runner.market.engine.lock().await;
     let mark = runner.mark(&runner.owned(), &e);
     let report = json!({"diagnostic":command!="run","execution_performance_included":command=="run" && runner.state.limits.rehearsal_bps.is_none(),
         "state":runner.state,"inventory":mark,"cash_change_usdc":quantity::amount(&runner.state.balances,e.universe.usdc)-quantity::amount(&runner.state.baseline,e.universe.usdc),
         "inventory_adjusted_change_usdc":runner.equity(&e).ok().zip(runner.baseline_value().ok()).map(|(end,start)|end-start),
-        "unresolved_exposure":runner.state.attempt.is_some() || runner.state.orders.iter().any(|o|!o.applied),
+        "unresolved_exposure":unresolved,
         "receipt_to_decision":e.stats.receipt_to_decision.report(),"queue_age":e.stats.queue_age.report(),
         "submission_response":runner.responses.report(),"fill_and_balance_confirmation":runner.confirmations.report(),
         "durable_write":runner.log.writes.report(),"cpu_quota":cpu(),
@@ -1881,8 +2008,26 @@ pub async fn run(args: &[String]) -> Result<()> {
     drop(e);
     runner.log.event("session_report", report.clone(), true)?;
     journal::write_json(&dir.join("final.json"), &report)?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    if serve {
+        println!(
+            "session {} {}: {} orders, change {} USDC, unresolved {unresolved}",
+            runner.state.session,
+            runner.state.blocked.as_deref().unwrap_or(&runner.state.phase),
+            runner.state.orders.len(),
+            report["inventory_adjusted_change_usdc"]
+        );
+    } else {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    }
     runner.market.finish().await?;
+    if let Some(halt) = result.as_ref().err().and_then(|e| e.downcast_ref::<Halt>()) {
+        if serve && !unresolved {
+            let halt = json!({"reason":halt.0,"utc_ms":utc_ms(),"session":runner.state.session});
+            journal::write_json(&Path::new(ROOT).join("halt.json"), &halt)?;
+            eprintln!("Halted: {halt}");
+            std::process::exit(HALTED);
+        }
+    }
     result
 }
 async fn execute(
@@ -1918,11 +2063,7 @@ async fn execute(
         return r.log.save(&r.state, "explicit_cleanup_complete");
     }
     if command == "run" {
-        let allow: BTreeSet<_> = value(args, "--routes")
-            .unwrap()
-            .split(',')
-            .map(str::to_owned)
-            .collect();
+        let allow: BTreeSet<_> = r.state.allowed.iter().map(|route| route.id.clone()).collect();
         {
             let e = r.market.engine.lock().await;
             ensure!(
@@ -1934,11 +2075,16 @@ async fn execute(
         }
         let mut eligible = BTreeMap::<String, (bool, u64)>::new();
         let longest = r.state.allowed.iter().map(|route| route.edges.len()).max();
+        let mut next_status = Instant::now();
         while Instant::now() < r.entry_deadline && r.action_room(longest.unwrap_or(0)) {
             ensure!(
                 r.market.failure.lock().await.is_none(),
                 "live recording/feed failed"
             );
+            if Instant::now() >= next_status {
+                next_status = Instant::now() + Duration::from_secs(60);
+                r.write_status().await?;
+            }
             if r.market.healthy().await.is_err() {
                 // Reconnecting with nothing held: wait, do not enter and do not end the session.
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2183,7 +2329,10 @@ mod tests {
         .unwrap();
         assert_eq!(p.orders[2].qty, dec("0.59").unwrap());
         assert!(p.opening_inventory_debit > Decimal::ONE);
-        assert_eq!(p.estimate.profit, p.cash_profit - p.opening_inventory_debit);
+        assert_eq!(
+            p.estimate.profit,
+            p.cash_profit - p.opening_inventory_debit + p.residual_credit.unwrap()
+        );
         let mut future = priced_engine();
         let i = p.orders[1].edge.market;
         let raw=json!({"channel":"l2Book","data":{"coin":"@255","time":2,"levels":[[{"px":"89","sz":"1000"}],[{"px":"90","sz":"1000"}]]}}).to_string();
@@ -2204,6 +2353,17 @@ mod tests {
     fn plan(e: &Engine) -> quantity::LivePlan {
         let route = routes(&e.universe, &e.config).unwrap()[0].clone();
         quantity::live_plan(&route, Decimal::from(50), &Balances::new(), &e.books, &e.universe, &e.config, e.now).unwrap()
+    }
+    #[test]
+    fn a_kept_sub_lot_is_not_a_loss() {
+        // USDC -> HYPE -> USDT0 -> USDC, 50 USDC, no HYPE dust: 0.0096 HYPE stays in the account.
+        let p = plan(&priced_engine());
+        let kept = p.estimate.residual[&150];
+        assert!(kept > dec("0.009").unwrap() && kept < dec("0.01").unwrap());
+        let cash_bps = p.cash_profit / Decimal::from(50) * Decimal::from(10000);
+        assert!(cash_bps < Decimal::from(-150), "{cash_bps}");
+        // What the loop costs at these prices: two 7 bps fees, a 1.4 bps one and the spreads.
+        assert!(p.estimate.bps > Decimal::from(-25) && p.estimate.bps < Decimal::from(-10), "{}", p.estimate.bps);
     }
     #[test]
     fn live_plan_rejects_thin_exit() {
@@ -2301,6 +2461,7 @@ mod tests {
                 duration_secs: 1800,
                 max_actions: 32,
                 rehearsal_bps: None,
+                daily_loss: false,
             },
             baseline: Balances::from([(u.usdc, Decimal::from(75))]),
             baseline_value: Some(Decimal::from(75)),
@@ -2516,6 +2677,27 @@ mod tests {
         assert!(!r.await_marks(&hype).await.unwrap().all_dust);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn the_daily_loss_reference_survives_restarts_and_old_tapes_go_first() {
+        let root = std::env::temp_dir().join(format!("live-day-{}", hyperliquid::utc_ns()));
+        std::fs::create_dir(&root).unwrap();
+        let day = 86_400_000;
+        assert_eq!(day_equity(&root, 5 * day, Decimal::from(98)).unwrap(), Decimal::from(98));
+        // A restart later that day, after a loss: still counted from 98. The next day: from 95.
+        assert_eq!(day_equity(&root, 6 * day - 1, Decimal::from(95)).unwrap(), Decimal::from(98));
+        assert_eq!(day_equity(&root, 6 * day, Decimal::from(95)).unwrap(), Decimal::from(95));
+        for name in ["auto-1", "auto-2", "auto-3"] {
+            std::fs::create_dir_all(root.join(name).join("market")).unwrap();
+            std::fs::write(root.join(name).join("execution.jsonl"), "x").unwrap();
+            std::fs::write(root.join(name).join("market/events"), [0; 100]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        prune_tapes(&root, 250).unwrap();
+        let has = |n: &str, f: &str| root.join(n).join(f).exists();
+        assert!(!has("auto-1", "market") && has("auto-2", "market") && has("auto-3", "market"));
+        assert!(has("auto-1", "execution.jsonl"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     async fn recovered_fill(partial: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut s = fixture();
@@ -2639,10 +2821,14 @@ mod tests {
                 .all_dust
         );
         e.now = 2_000_000_000;
+        let dust = r.mark(&Balances::from([(base, dec("0.00000999").unwrap())]), &e);
+        assert!(dust.all_dust, "a sub-lot keeps its last bid when the market is quiet");
+        assert_eq!(dust.indicative_usdc, dec("0.00086342571").ok());
         assert!(
-            !r.mark(&Balances::from([(base, dec("0.00000999").unwrap())]), &e)
-                .all_dust,
-            "missing marks cannot establish safe residuals"
+            r.mark(&Balances::from([(base, dec("0.00001001").unwrap())]), &e)
+                .indicative_usdc
+                .is_none(),
+            "a whole lot needs a fresh mark"
         );
         drop(r);
         std::fs::remove_dir_all(dir).unwrap();
