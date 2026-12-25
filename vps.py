@@ -245,8 +245,9 @@ def config():
 
 
 def deploy(image):
-    if ssh(f"systemctl is-active {LIVE_UNIT} || true", capture=True).stdout.strip() == "active":
-        sys.exit(f"refused: starting the paper unit would stop {LIVE_UNIT}, which trades real money")
+    # Enabled counts too: a halted or restarting live unit still owns the connection and the key.
+    if ssh(f"systemctl is-enabled {LIVE_UNIT} 2>/dev/null || true", capture=True).stdout.strip() == "enabled":
+        sys.exit(f"refused: {LIVE_UNIT} is installed for real orders and the paper unit would stop it; `live stop` first")
     exe, hashes = binary(image)
     upload({"bellman-arb.new": (exe, 0o755), "SOURCE_SHA256": (hashes, 0o644), "config.toml": (config().encode(), 0o644)})
     starts()
@@ -351,7 +352,7 @@ def live(args):
     closed stdout would panic it)."""
     action, rest = (args[0] if args else "status"), args[1:]
     creds = f"--credentials {LIVE_REMOTE}/hyperliquid.env"
-    if action in ("validate", "cleanup", "run", "start", "resume", "creds"):
+    if action in ("validate", "cleanup", "run", "start", "resume"):
         own_address()
     if action in ("start", "resume"):
         if action == "start" and "--allow-real-orders" not in rest:

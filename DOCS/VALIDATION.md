@@ -25,6 +25,17 @@ Found on the way and fixed:
 
 From this PC an order takes 0.84 to 1.06 s to be answered and a triangle 2.4 to 5.4 s from first to last fill.
 
+**Non-stop mode, same day.** All with real orders and `--rehearsal-bps -60`:
+
+| Test | Result |
+|---|---|
+| `serve` killed with an order in flight, started again (PC, twice) | Once the order had filled, once not (`iocCancelRejected`); both recognised, inventory sold, next session traded |
+| 9 loops on 6 routes in a row (PC) | 36 orders settled; 3 were not sent because the book had aged 1.02 to 1.54 s |
+| Day reference raised by 10 USDC (PC) | Loss stop, exit 3; a second start refused |
+| 4 loops on the Tokyo VPS (`tokyo-1`) | 4 of 4 completed; answer 0.62 to 0.82 s, confirmed 0.83 s median, triangles 1.6 to 2.6 s |
+
+With almost no HYPE dust in the account, `serve` entered nothing for 7 minutes at the -60 bps threshold: a loop's leftover of almost one HYPE lot counted as a 140 bps loss. It is now valued at the bid (`residual_credit` on `entry_plan`), for real orders only.
+
 ## Real-order guards and the Tokyo VPS — 5 December 2026
 
 Goal: run the bot on the Tokyo VPS as XEMM does, paper first, and prepare real orders. Result: the real-order code is prepared and tested without an order. The paper bot runs on the VPS since 05:54 UTC, on XEMM's address, after the user accepted 8 of Hyperliquid's 10 connections for the paper bot only; a real-order session there is still refused.
