@@ -233,7 +233,7 @@ docker @live cleanup --session ID --allow-real-orders                  # after a
 
 **How an attempt works**
 
-- *Entry:* the estimate must exceed the threshold and the bail-out loss (`bailout_loss_bps`) stay within `max_bailout_loss_bps`. Leftover inventory it uses up is charged. A new sub-lot remainder is valued at the bid: 0.71 HYPE delivers 0.7095 after the fee, so 0.0095 stays, ~140 bps of 50 USDC; counted as lost, as paper does, no small loop would qualify.
+- *Entry:* the opportunity must have lasted 0.5 s without a break (`MUST_LAST`): an order needs that long to match, and quotes that flash for less cannot be caught. The estimate must exceed the threshold and the bail-out loss (`bailout_loss_bps`) stay within `max_bailout_loss_bps`. Leftover inventory it uses up is charged. A new sub-lot remainder is valued at the bid: 0.71 HYPE delivers 0.7095 after the fee, so 0.0095 stays, ~140 bps of 50 USDC; counted as lost, as paper does, no small loop would qualify.
 - *Legs:* each is an IOC funded only by confirmed fills. The intent is on disk before it is sent, and no order is ever sent twice: an unknown outcome is settled by its ID. A leg whose book has aged or moved past the bound is not sent.
 - *Failure:* every remaining whole lot is sold to USDC (`FrontendMarket`, 50 bps limit, two orders per token, 120 s; a recovery starts with a fresh budget). Sub-lot remainders stay in the account and are used by later loops.
 - *What ends a session:* reads are repeated and reconnects, missing marks or a trailing read server are waited out. A storage failure stops all inventory orders. SIGTERM sells first.

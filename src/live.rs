@@ -1538,6 +1538,27 @@ fn strategy_inventory(b: &Balances, allowed: &[Route], u: &Universe) -> Balances
         .map(|(t, q)| (*t, *q))
         .collect()
 }
+/// An opportunity must have lasted this long before an entry. An order needs about 0.5 s to match;
+/// on 2026-12-26 five entries chased LINK0 quotes that were gone after 0.2 to 0.4 s.
+const MUST_LAST: Duration = Duration::from_millis(500);
+/// Since when a route has qualified without a break, and how many times it has started to.
+type Eligible = (Option<Instant>, u64);
+fn lasts(state: &mut Eligible, qualifies: bool, now: Instant) -> bool {
+    if !qualifies {
+        state.0 = None;
+        return false;
+    }
+    if state.0.is_none() {
+        state.1 += 1;
+    }
+    now - *state.0.get_or_insert(now) >= MUST_LAST
+}
+/// Nobody watched the prices during an attempt or a reconnect: that time does not count.
+fn restart_clocks(eligible: &mut BTreeMap<String, Eligible>) {
+    for (since, _) in eligible.values_mut() {
+        *since = since.map(|_| Instant::now());
+    }
+}
 fn prepare_planned(planned: &Order, input: Decimal, e: &Engine) -> Result<Order> {
     let edge = planned.edge;
     let budget = if edge.buy {
@@ -2070,7 +2091,7 @@ async fn execute(
                 "unknown route allowlist"
             );
         }
-        let mut eligible = BTreeMap::<String, (bool, u64)>::new();
+        let mut eligible = BTreeMap::<String, Eligible>::new();
         let longest = r.state.allowed.iter().map(|route| route.edges.len()).max();
         let mut next_status = Instant::now();
         while Instant::now() < r.entry_deadline && r.action_room(longest.unwrap_or(0)) {
@@ -2085,6 +2106,7 @@ async fn execute(
             if r.market.healthy().await.is_err() {
                 // Reconnecting with nothing held: wait, do not enter and do not end the session.
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                restart_clocks(&mut eligible);
                 continue;
             }
             let choice = {
@@ -2114,12 +2136,9 @@ async fn execute(
                     } else {
                         None
                     };
-                    let state = eligible.entry(route.id.clone()).or_insert((false, 0));
-                    if plan.is_some() && !state.0 {
-                        state.1 += 1;
-                    }
-                    state.0 = plan.is_some();
-                    if let Some(p) = plan {
+                    let state = eligible.entry(route.id.clone()).or_default();
+                    let lasting = lasts(state, plan.is_some(), Instant::now());
+                    if let Some(p) = plan.filter(|_| lasting) {
                         if r.state.tried.get(&route.id) != Some(&state.1) {
                             choices.push((route.clone(), state.1, p.estimate.profit));
                         }
@@ -2135,6 +2154,7 @@ async fn execute(
             if let Some((route, epoch, _)) = choice {
                 r.state.tried.insert(route.id.clone(), epoch);
                 r.cycle(route, false, false).await?;
+                restart_clocks(&mut eligible);
             } else {
                 let _ =
                     tokio::time::timeout(Duration::from_secs(1), r.market.changed.notified()).await;
@@ -2361,6 +2381,17 @@ mod tests {
         assert!(cash_bps < Decimal::from(-150), "{cash_bps}");
         // What the loop costs at these prices: two 7 bps fees, a 1.4 bps one and the spreads.
         assert!(p.estimate.bps > Decimal::from(-25) && p.estimate.bps < Decimal::from(-10), "{}", p.estimate.bps);
+    }
+    #[test]
+    fn a_flashed_quote_is_not_entered() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        let mut state = Eligible::default();
+        // Gone after 0.43 s, as LINK0 at 06:30:30 on 2026-12-26; back later: the clock starts again.
+        assert!(!lasts(&mut state, true, t) && !lasts(&mut state, true, t + ms(428)));
+        assert!(!lasts(&mut state, false, t + ms(430)) && !lasts(&mut state, true, t + ms(700)));
+        assert!(!lasts(&mut state, true, t + ms(1199)) && lasts(&mut state, true, t + ms(1200)));
+        // Still the same, second opportunity: `tried` allows one entry for it.
+        assert!(lasts(&mut state, true, t + ms(9000)) && state.1 == 2);
     }
     #[test]
     fn live_plan_rejects_thin_exit() {

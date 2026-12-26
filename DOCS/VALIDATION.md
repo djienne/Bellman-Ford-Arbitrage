@@ -36,6 +36,15 @@ From this PC an order takes 0.84 to 1.06 s to be answered and a triangle 2.4 to 
 
 With almost no HYPE dust in the account, `serve` entered nothing for 7 minutes at the -60 bps threshold: a loop's leftover of almost one HYPE lot counted as a 140 bps loss. It is now valued at the bid (`residual_credit` on `entry_plan`), for real orders only.
 
+## First real entries, and flashed quotes — 26 December 2026
+
+First full UTC day of `serve`: 6 entries at the normal 5 bps threshold, 0 completed, all sold back, −0.21 USDC. The daily change of session at 00:00 UTC worked.
+
+- Five entries (06:30 to 06:42 UTC, estimates 580 to 2,670 bps) followed a LINK0/USDT0 ask of about 220 USDC at 6.1 to 7.3 against a USDC bid of 7.74. The tape shows each such ask bought 0.2 to 0.4 s later, always whole: probably one trader on both sides. The second leg was refused each time (`planned_price_moved`), rightly: the next ask was 13.
+- One entry (5.3 bps, HYPE and USDE) got 27 bps less on its second leg.
+
+An entry now needs an opportunity that has lasted 0.5 s (`MUST_LAST`, real orders only). In two days of paper recordings on the PC all 35 LINK0 episodes were shorter (longest 0.46 s), and so were 106 of the 230 others.
+
 ## Real-order guards and the Tokyo VPS — 5 December 2026
 
 Goal: run the bot on the Tokyo VPS as XEMM does, paper first, and prepare real orders. Result: the real-order code is prepared and tested without an order. The paper bot runs on the VPS since 05:54 UTC, on XEMM's address, after the user accepted 8 of Hyperliquid's 10 connections for the paper bot only; a real-order session there is still refused.
